@@ -12,9 +12,11 @@
 //!   foreign-key column.  For `HasOne`/`HasMany` it always rewrites to a
 //!   foreign-key IN subquery against the related table.
 //!
-//! - [`try_lift_relation_path_predicate`] fires on a comparison
-//!   (`Expr::BinaryOp`), a `LIKE`/`ILIKE` (`Expr::Like`), or a variant
-//!   check (`Expr::IsVariant`) whose subject walks a relation field. For
+//! - [`try_lift_relation_path_predicate`] fires on a predicate whose
+//!   subject walks a relation field: a comparison (`Expr::BinaryOp`), a
+//!   `LIKE`/`ILIKE` (`Expr::Like`), a prefix match (`Expr::StartsWith`), a
+//!   range (`Expr::Between`), a list membership (`Expr::InList`), a null
+//!   check (`Expr::IsNull`), or a variant check (`Expr::IsVariant`). For
 //!   example, filtering profiles by their user's name
 //!   (`profile.user.name = 'alice'`) rewrites to:
 //!
@@ -24,6 +26,11 @@
 //!
 //!   Simplification combines compatible subqueries after this pass, before
 //!   lowering extracts subqueries into separate statements.
+//!
+//! A path into a relation's target that is still in a filter after these
+//! rewrites is an error. Lowering has no column for a relation field: the
+//! path would lower to `NULL`, and the filter would select the wrong rows
+//! (none for `IN`, all of them for `IS NULL`) instead of failing.
 //!
 //! The relation a path walks may be a field of the model or a `belongs_to`
 //! inside one of its embedded types (`v.human.name = 'alice'`, where
@@ -46,6 +53,8 @@
 //! the visitor and the unit tests can both call them without constructing
 //! a `LiftInSubquery`.
 
+use std::cell::RefCell;
+
 use toasty_core::{
     schema::app::{self, BelongsTo, FieldId, FieldTy, ModelId},
     stmt::{self, Expr, ExprContext, IntoExprTarget, Visit, VisitMut},
@@ -61,22 +70,63 @@ use super::relation_expr;
 pub(super) struct LiftInSubquery<'a> {
     cx: ExprContext<'a>,
     exclude_nulls: bool,
+    /// Whether the walk is inside a filter (a `WHERE` clause or an update's
+    /// condition) of the statement `cx` is scoped to.
+    in_filter: bool,
+    /// The first path into a relation's target that no rewrite lifted.
+    error: &'a RefCell<Option<crate::Error>>,
 }
 
-impl<'a> LiftInSubquery<'a> {
-    pub(super) fn new(cx: ExprContext<'a>, exclude_nulls: bool) -> Self {
-        Self { cx, exclude_nulls }
-    }
-
-    pub(super) fn rewrite(&mut self, stmt: &mut stmt::Statement) {
-        self.visit_mut(stmt);
+impl LiftInSubquery<'_> {
+    /// Lift the relation references in `stmt`. Fails when a filter keeps a
+    /// path into a relation's target that no rewrite handles.
+    pub(super) fn rewrite(
+        cx: ExprContext<'_>,
+        exclude_nulls: bool,
+        stmt: &mut stmt::Statement,
+    ) -> crate::Result<()> {
+        let error = RefCell::new(None);
+        LiftInSubquery {
+            cx,
+            exclude_nulls,
+            in_filter: false,
+            error: &error,
+        }
+        .visit_mut(stmt);
+        error.into_inner().map_or(Ok(()), Err)
     }
 
     fn scope<'scope>(&'scope self, target: impl IntoExprTarget<'scope>) -> LiftInSubquery<'scope> {
         LiftInSubquery {
             cx: self.cx.scope(target),
             exclude_nulls: self.exclude_nulls,
+            in_filter: false,
+            error: self.error,
         }
+    }
+
+    /// Record an error for a path into a relation's target left in a filter
+    /// after the rewrites. Its relation field has no column, so lowering
+    /// would read it as `NULL` and the filter would select the wrong rows.
+    fn reject_unlifted_relation_path(&self, expr: &stmt::Expr) -> bool {
+        if !self.in_filter || !matches!(expr, Expr::Project(_) | Expr::Variant(_)) {
+            return false;
+        }
+        let Some(relation) = relation_expr::resolve(&self.cx, expr) else {
+            return false;
+        };
+        if relation.is_endpoint() {
+            return false;
+        }
+        let mut error = self.error.borrow_mut();
+        if error.is_none() {
+            *error = Some(crate::Error::unsupported_feature(format!(
+                "a filter of this shape on a field reached through the relation `{}` is not \
+                 supported; filter the related model with `.in_query()` instead",
+                relation.field.name.app.as_deref().unwrap_or_default(),
+            )));
+        }
+        true
     }
 
     fn exclude_nulls(&self, expr: &mut stmt::Expr) {
@@ -117,15 +167,34 @@ impl VisitMut for LiftInSubquery<'_> {
             stmt::Expr::InSubquery(e) if !e.negated => {
                 lift_in_subquery(&self.cx, &e.expr, &e.query)
             }
-            stmt::Expr::BinaryOp(_) | stmt::Expr::Like(_) | stmt::Expr::IsVariant(_) => {
-                try_lift_relation_path_predicate(&self.cx, expr)
+            // Normalization expands `.is_some()` to `Not(IsNull(..))`. Lift
+            // the pair as one `IS NOT NULL` on the related row: lifting the
+            // inner check alone gives `NOT (fk IN (..))`, which also admits a
+            // row with no related record, such as a null foreign key.
+            stmt::Expr::Not(e)
+                if let stmt::Expr::IsNull(is_null) = &*e.expr
+                    && !is_null.negated =>
+            {
+                try_lift_relation_path_predicate(
+                    &self.cx,
+                    &stmt::Expr::is_not_null((*is_null.expr).clone()),
+                )
             }
+            stmt::Expr::BinaryOp(_)
+            | stmt::Expr::Like(_)
+            | stmt::Expr::StartsWith(_)
+            | stmt::Expr::Between(_)
+            | stmt::Expr::InList(_)
+            | stmt::Expr::IsNull(_)
+            | stmt::Expr::IsVariant(_) => try_lift_relation_path_predicate(&self.cx, expr),
             _ => None,
         };
 
         if let Some(mut lifted) = lifted {
             self.exclude_nulls(&mut lifted);
             *expr = lifted;
+        } else if self.reject_unlifted_relation_path(expr) {
+            return;
         }
 
         // Walk children (which may themselves be expressions needing
@@ -178,6 +247,12 @@ impl VisitMut for LiftInSubquery<'_> {
         }
     }
 
+    fn visit_filter_mut(&mut self, filter: &mut stmt::Filter) {
+        let in_filter = std::mem::replace(&mut self.in_filter, true);
+        stmt::visit_mut::visit_filter_mut(self, filter);
+        self.in_filter = in_filter;
+    }
+
     fn visit_stmt_select_mut(&mut self, stmt: &mut stmt::Select) {
         self.visit_source_mut(&mut stmt.source);
 
@@ -196,7 +271,9 @@ impl VisitMut for LiftInSubquery<'_> {
         s.visit_filter_mut(&mut stmt.filter);
 
         if let Some(expr) = &mut stmt.condition.expr {
+            s.in_filter = true;
             s.visit_expr_mut(expr);
+            s.in_filter = false;
         }
 
         if let Some(returning) = &mut stmt.returning {
@@ -553,10 +630,13 @@ fn try_fuse_paired_relations(
 /// Profile.user_id IN (SELECT User.id FROM User WHERE User.name = 'alice')
 /// ```
 ///
-/// The same applies to `LIKE`/`ILIKE` (`profile.user.name LIKE 'al%'`) and
-/// to a variant check on an enum reached through the relation
+/// The same applies to `LIKE`/`ILIKE` (`profile.user.name LIKE 'al%'`), a
+/// prefix match, a range, a list membership
+/// (`role.kind IN (Admin, Editor)`), a null check (`user.company.vat IS NOT
+/// NULL`) and a variant check on an enum reached through the relation
 /// (`link.item.state IS Selected`, the guard the typed layer fixes next to
-/// `link.item.state.selected.value == x`).
+/// `link.item.state.selected.value == x`). The predicate moves into the
+/// subquery whole, so `IS NOT NULL` stays a test of the related row.
 ///
 /// Returns `None` when `expr` is not one of those predicates or its subject
 /// does not walk a relation.
@@ -593,6 +673,25 @@ fn resolve_relation_predicate<'a>(
                 pattern: e.pattern.clone(),
                 escape: e.escape,
                 case_insensitive: e.case_insensitive,
+            }
+            .into()
+        }),
+        Expr::StartsWith(e) => resolve_relation_path_predicate(cx, &e.expr, |target_lhs| {
+            Expr::starts_with(target_lhs, (*e.prefix).clone())
+        }),
+        Expr::Between(e) => resolve_relation_path_predicate(cx, &e.expr, |target_lhs| {
+            Expr::between(target_lhs, (*e.low).clone(), (*e.high).clone())
+        }),
+        // The subject is the left side only: the list holds the values to
+        // match, and a path *at* a relation (`profile.user IN list`) compares
+        // keys and resolves to no target expression.
+        Expr::InList(e) => resolve_relation_path_predicate(cx, &e.expr, |target_lhs| {
+            Expr::in_list(target_lhs, (*e.list).clone())
+        }),
+        Expr::IsNull(e) => resolve_relation_path_predicate(cx, &e.expr, |target_lhs| {
+            stmt::ExprIsNull {
+                expr: Box::new(target_lhs),
+                negated: e.negated,
             }
             .into()
         }),

@@ -110,8 +110,13 @@ impl LoweringState<'_> {
         // BelongsTo→FK) fires inside the lowering walk itself via
         // `LowerStatement::visit_expr_binary_op_mut`.
         association::RewriteVia::new(expr_cx).rewrite(&mut stmt);
-        lift_in_subquery::LiftInSubquery::new(expr_cx, self.engine.capability.sql())
-            .rewrite(&mut stmt);
+        if let Err(err) = lift_in_subquery::LiftInSubquery::rewrite(
+            expr_cx,
+            self.engine.capability.sql(),
+            &mut stmt,
+        ) {
+            self.errors.push(err);
+        }
         lift_update_query::LiftUpdateQuery::new().rewrite(&mut stmt);
 
         // Combine compatible IN subqueries after relation lifting and before
@@ -2113,11 +2118,13 @@ impl<'a, 'b> LowerStatement<'a, 'b> {
             // (model→PK, BelongsTo→FK) fires inside the lowering walk via
             // `LowerStatement::visit_expr_binary_op_mut`.
             association::RewriteVia::new(child.expr_cx).rewrite(&mut stmt);
-            lift_in_subquery::LiftInSubquery::new(
+            if let Err(err) = lift_in_subquery::LiftInSubquery::rewrite(
                 child.expr_cx,
                 child.state.engine.capability.sql(),
-            )
-            .rewrite(&mut stmt);
+                &mut stmt,
+            ) {
+                child.state.errors.push(err);
+            }
             // Combine compatible IN subqueries before the lowering walk
             // extracts them into separate NoSQL statements.
             Simplify::with_context(child.expr_cx, child.state.engine.capability)
