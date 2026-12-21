@@ -1,8 +1,9 @@
-use crate::{Flavor, Project, extract, theme::dialoguer_theme};
-use anyhow::Result;
+use super::answers::{self, Answer, Answers, Kind, Question};
+use crate::{Flavor, Project, extract, theme::dialoguer_theme, utility::is_interactive};
+use anyhow::{Context, Result};
 use clap::Parser;
 use console::style;
-use dialoguer::Select;
+use dialoguer::{Confirm, Select};
 use hashbrown::{HashMap, HashSet};
 use rand::RngExt;
 use std::fs;
@@ -19,8 +20,13 @@ use toasty::schema::{
 /// migration file, writes a new snapshot, and updates the history file.
 ///
 /// When the diff contains dropped-and-added tables, columns, or indices, the
-/// command interactively asks whether these are renames rather than
-/// drop-then-create pairs.
+/// command asks whether these are renames rather than drop-then-create pairs.
+/// Choosing to drop must be confirmed, and the confirmation defaults to no.
+///
+/// The questions can be answered with the `--rename-*` and `--drop-*` flags
+/// instead, which lets the command run without a terminal. Without a terminal,
+/// a question that no flag answers is an error: the command never assumes
+/// that something was dropped.
 ///
 /// If no schema changes are detected, the command exits without creating any
 /// files.
@@ -37,6 +43,57 @@ pub struct GenerateCommand {
     /// Bin target to extract the schema from, when the package has several
     #[arg(long)]
     bin: Option<String>,
+
+    /// Answer that a table was renamed: `old=new`. Can be repeated.
+    #[arg(long, value_name = "OLD=NEW")]
+    rename_table: Vec<String>,
+
+    /// Answer that a column was renamed: `table.old=new`, with the table's
+    /// name in the previous snapshot. Can be repeated.
+    #[arg(long, value_name = "TABLE.OLD=NEW")]
+    rename_column: Vec<String>,
+
+    /// Answer that an index was renamed: `table.old=new`, with the table's
+    /// name in the previous snapshot. Can be repeated.
+    #[arg(long, value_name = "TABLE.OLD=NEW")]
+    rename_index: Vec<String>,
+
+    /// Answer that a table was dropped: `name`. Can be repeated.
+    #[arg(long, value_name = "NAME")]
+    drop_table: Vec<String>,
+
+    /// Answer that a column was dropped: `table.name`. Can be repeated.
+    #[arg(long, value_name = "TABLE.NAME")]
+    drop_column: Vec<String>,
+
+    /// Answer that an index was dropped: `table.name`. Can be repeated.
+    #[arg(long, value_name = "TABLE.NAME")]
+    drop_index: Vec<String>,
+}
+
+/// Asks one question at the terminal.
+type Ask<'a> = &'a mut dyn FnMut(&Question) -> Result<Answer>;
+
+/// Answers a question from the flags, or else at the terminal. Without a
+/// terminal, the question is recorded in `unanswered` and answered with a
+/// placeholder; the caller must fail before it generates anything.
+fn resolve(
+    question: Question,
+    answers: &mut Answers,
+    ask: &mut Option<Ask<'_>>,
+    unanswered: &mut Vec<Question>,
+) -> Result<Answer> {
+    if let Some(answer) = answers.answer(&question)? {
+        return Ok(answer);
+    }
+
+    match ask {
+        Some(ask) => ask(&question).with_context(|| format!("no answer was read for: {question}")),
+        None => {
+            unanswered.push(question);
+            Ok(Answer::Drop)
+        }
+    }
 }
 
 /// A rename the user confirmed, to be added to the hints.
@@ -54,16 +111,26 @@ struct ConfirmedDrops {
     indices: HashMap<TableId, HashSet<IndexId>>,
 }
 
-/// Collects rename hints by interactively asking the user about potential renames
-fn collect_rename_hints(previous_schema: &Schema, schema: &Schema) -> Result<diff::RenameHints> {
+/// Collects rename hints by asking about potential renames: from the flags in
+/// `answers`, then at the terminal through `ask`. With no `ask`, a question the
+/// flags do not answer is an error.
+fn collect_rename_hints(
+    previous_schema: &Schema,
+    schema: &Schema,
+    answers: &mut Answers,
+    mut ask: Option<Ask<'_>>,
+) -> Result<diff::RenameHints> {
     let mut hints = diff::RenameHints::default();
     let mut confirmed = ConfirmedDrops::default();
+    let mut unanswered = Vec::new();
 
     // Every confirmed rename changes the diff, so it is regenerated and the
     // remaining questions asked against the new one.
     loop {
         let diff = diff::Schema::from(previous_schema, schema, &hints);
-        let Some(rename) = ask_next_rename(&diff, &mut confirmed)? else {
+        let Some(rename) =
+            ask_next_rename(&diff, &mut confirmed, answers, &mut ask, &mut unanswered)?
+        else {
             break;
         };
 
@@ -74,15 +141,36 @@ fn collect_rename_hints(previous_schema: &Schema, schema: &Schema) -> Result<dif
         }
     }
 
+    // A flag that matched nothing is reported with the questions it was meant
+    // for: a misspelled name leaves both behind.
+    let leftover = answers.finish().err();
+    if !unanswered.is_empty() {
+        let mut message = answers::unanswered(&unanswered).to_string();
+        if let Some(leftover) = leftover {
+            message.push('\n');
+            message.push_str(&leftover.to_string());
+        }
+        anyhow::bail!(message);
+    }
+    if let Some(leftover) = leftover {
+        return Err(leftover);
+    }
+
     Ok(hints)
 }
 
 /// Walks the diff asking about each dropped table, column, and index that has
-/// an added counterpart, until the user picks a rename. Returns `None` once
-/// every drop has been confirmed.
+/// an added counterpart, until a question is answered with a rename. Returns
+/// `None` once every drop has been confirmed.
+///
+/// Every dropped item is noted in the answers, with an added counterpart or
+/// not, so a `--drop-*` flag for a plain drop is not reported as unused.
 fn ask_next_rename(
     diff: &diff::Schema<'_>,
     confirmed: &mut ConfirmedDrops,
+    answers: &mut Answers,
+    ask: &mut Option<Ask<'_>>,
+    unanswered: &mut Vec<Question>,
 ) -> Result<Option<Rename>> {
     let added_tables: Vec<_> = diff
         .tables()
@@ -93,22 +181,25 @@ fn ask_next_rename(
         })
         .collect();
 
-    if !added_tables.is_empty() {
-        for item in diff.tables() {
-            let diff::Table::Drop(dropped) = item else {
-                continue;
-            };
-            if confirmed.tables.contains(&dropped.id) {
-                continue;
-            }
+    for item in diff.tables() {
+        let diff::Table::Drop(dropped) = item else {
+            continue;
+        };
+        answers.note_dropped(Kind::Table, None, &dropped.name);
+        if added_tables.is_empty() || confirmed.tables.contains(&dropped.id) {
+            continue;
+        }
 
-            let prompt = format!("  Table \"{}\" is missing", dropped.name);
-            let names: Vec<_> = added_tables.iter().map(|t| t.name.as_str()).collect();
-            match ask_rename(prompt, &dropped.name, &names)? {
-                Some(to) => return Ok(Some(Rename::Table(dropped.id, added_tables[to].id))),
-                None => {
-                    confirmed.tables.insert(dropped.id);
-                }
+        let question = Question {
+            kind: Kind::Table,
+            scope: None,
+            missing: dropped.name.clone(),
+            candidates: added_tables.iter().map(|t| t.name.clone()).collect(),
+        };
+        match resolve(question, answers, ask, unanswered)? {
+            Answer::Rename(to) => return Ok(Some(Rename::Table(dropped.id, added_tables[to].id))),
+            Answer::Drop => {
+                confirmed.tables.insert(dropped.id);
             }
         }
     }
@@ -132,28 +223,28 @@ fn ask_next_rename(
             })
             .collect();
 
-        if !added_columns.is_empty() {
-            let confirmed = confirmed.columns.entry(previous.id).or_default();
-            for item in columns {
-                let diff::Column::Drop(dropped) = item else {
-                    continue;
-                };
-                if confirmed.contains(&dropped.id) {
-                    continue;
-                }
+        let confirmed_columns = confirmed.columns.entry(previous.id).or_default();
+        for item in columns {
+            let diff::Column::Drop(dropped) = item else {
+                continue;
+            };
+            answers.note_dropped(Kind::Column, Some(&previous.name), &dropped.name);
+            if added_columns.is_empty() || confirmed_columns.contains(&dropped.id) {
+                continue;
+            }
 
-                let prompt = format!(
-                    "  Column \"{}\".\"{}\" is missing",
-                    previous.name, dropped.name
-                );
-                let names: Vec<_> = added_columns.iter().map(|c| c.name.as_str()).collect();
-                match ask_rename(prompt, &dropped.name, &names)? {
-                    Some(to) => {
-                        return Ok(Some(Rename::Column(dropped.id, added_columns[to].id)));
-                    }
-                    None => {
-                        confirmed.insert(dropped.id);
-                    }
+            let question = Question {
+                kind: Kind::Column,
+                scope: Some(previous.name.clone()),
+                missing: dropped.name.clone(),
+                candidates: added_columns.iter().map(|c| c.name.clone()).collect(),
+            };
+            match resolve(question, answers, ask, unanswered)? {
+                Answer::Rename(to) => {
+                    return Ok(Some(Rename::Column(dropped.id, added_columns[to].id)));
+                }
+                Answer::Drop => {
+                    confirmed_columns.insert(dropped.id);
                 }
             }
         }
@@ -166,26 +257,28 @@ fn ask_next_rename(
             })
             .collect();
 
-        if !added_indices.is_empty() {
-            let confirmed = confirmed.indices.entry(previous.id).or_default();
-            for item in indices {
-                let diff::Index::Drop(dropped) = item else {
-                    continue;
-                };
-                if confirmed.contains(&dropped.id) {
-                    continue;
-                }
+        let confirmed_indices = confirmed.indices.entry(previous.id).or_default();
+        for item in indices {
+            let diff::Index::Drop(dropped) = item else {
+                continue;
+            };
+            answers.note_dropped(Kind::Index, Some(&previous.name), &dropped.name);
+            if added_indices.is_empty() || confirmed_indices.contains(&dropped.id) {
+                continue;
+            }
 
-                let prompt = format!(
-                    "  Index \"{}\".\"{}\" is missing",
-                    previous.name, dropped.name
-                );
-                let names: Vec<_> = added_indices.iter().map(|i| i.name.as_str()).collect();
-                match ask_rename(prompt, &dropped.name, &names)? {
-                    Some(to) => return Ok(Some(Rename::Index(dropped.id, added_indices[to].id))),
-                    None => {
-                        confirmed.insert(dropped.id);
-                    }
+            let question = Question {
+                kind: Kind::Index,
+                scope: Some(previous.name.clone()),
+                missing: dropped.name.clone(),
+                candidates: added_indices.iter().map(|i| i.name.clone()).collect(),
+            };
+            match resolve(question, answers, ask, unanswered)? {
+                Answer::Rename(to) => {
+                    return Ok(Some(Rename::Index(dropped.id, added_indices[to].id)));
+                }
+                Answer::Drop => {
+                    confirmed_indices.insert(dropped.id);
                 }
             }
         }
@@ -194,10 +287,6 @@ fn ask_next_rename(
     Ok(None)
 }
 
-/// Asks whether `dropped` was really dropped or renamed to one of `added`.
-///
-/// Returns the index into `added` of the chosen rename, or `None` when the
-/// user confirmed the drop.
 /// Replaces `next`'s comments with the ones `previous` recorded.
 ///
 /// Used when `schema_comments` is disabled: migrations then leave comments
@@ -247,21 +336,41 @@ fn carry_comments(previous: &Schema, next: &mut Schema, rename_hints: &diff::Ren
     }
 }
 
-fn ask_rename(prompt: String, dropped: &str, added: &[&str]) -> Result<Option<usize>> {
+/// Asks at the terminal whether the missing item was really dropped or renamed
+/// to one of the candidates. The selection opens on the first rename, not on
+/// dropping, and dropping needs a confirmation that defaults to no.
+fn ask_rename(question: &Question) -> Result<Answer> {
+    let dropped = &question.missing;
     let mut options = vec![format!("  Drop \"{dropped}\" ✖")];
     options.extend(
-        added
+        question
+            .candidates
             .iter()
             .map(|name| format!("  Rename \"{dropped}\" → \"{name}\"")),
     );
 
-    let selection = Select::with_theme(&dialoguer_theme())
-        .with_prompt(prompt)
-        .items(&options)
-        .default(0)
-        .interact()?;
+    loop {
+        let selection = Select::with_theme(&dialoguer_theme())
+            .with_prompt(question.prompt())
+            .items(&options)
+            .default(1)
+            .interact()?;
 
-    Ok(selection.checked_sub(1))
+        if let Some(to) = selection.checked_sub(1) {
+            return Ok(Answer::Rename(to));
+        }
+
+        let confirmed = Confirm::with_theme(&dialoguer_theme())
+            .with_prompt(format!(
+                "  Drop {} \"{dropped}\"? Its data is lost",
+                question.kind.noun()
+            ))
+            .default(false)
+            .interact()?;
+        if confirmed {
+            return Ok(Answer::Drop);
+        }
+    }
 }
 
 impl GenerateCommand {
@@ -272,6 +381,16 @@ impl GenerateCommand {
             style("Generate Migration").cyan().bold().underlined()
         );
         println!();
+
+        // Malformed flags fail before the package is built.
+        let mut answers = Answers::parse(
+            &self.rename_table,
+            &self.rename_column,
+            &self.rename_index,
+            &self.drop_table,
+            &self.drop_column,
+            &self.drop_index,
+        )?;
 
         let flavor = project.flavor(self.flavor)?;
         let mut schema = extract::extract_schema(project, flavor, self.bin.as_deref())?;
@@ -295,7 +414,13 @@ impl GenerateCommand {
             .map(|snapshot| snapshot.schema)
             .unwrap_or_else(Schema::default);
 
-        let rename_hints = collect_rename_hints(&previous_schema, &schema)?;
+        let mut ask_on_terminal = ask_rename;
+        let ask: Option<Ask<'_>> = if is_interactive() {
+            Some(&mut ask_on_terminal)
+        } else {
+            None
+        };
+        let rename_hints = collect_rename_hints(&previous_schema, &schema, &mut answers, ask)?;
         if !project.config.migration.schema_comments {
             carry_comments(&previous_schema, &mut schema, &rename_hints);
         }
@@ -455,5 +580,227 @@ mod tests {
         carry_comments(&previous, &mut next, &diff::RenameHints::new());
 
         assert_eq!(comments(&next), (None, None));
+    }
+
+    /// The questions about renames, answered by flags and at the terminal.
+    mod rename_questions {
+        use super::*;
+        use crate::migrate::fixtures::{describe, schema, table};
+
+        fn flags(
+            rename_tables: &[&str],
+            rename_columns: &[&str],
+            rename_indices: &[&str],
+            drop_tables: &[&str],
+            drop_columns: &[&str],
+            drop_indices: &[&str],
+        ) -> Answers {
+            let owned = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            Answers::parse(
+                &owned(rename_tables),
+                &owned(rename_columns),
+                &owned(rename_indices),
+                &owned(drop_tables),
+                &owned(drop_columns),
+                &owned(drop_indices),
+            )
+            .unwrap()
+        }
+
+        fn column_rename() -> (Schema, Schema) {
+            (
+                schema(vec![table(0, "users", &["email", "name"], &[])]),
+                schema(vec![table(0, "users", &["mail", "name"], &[])]),
+            )
+        }
+
+        #[test]
+        fn a_rename_flag_renames_a_column_without_a_terminal() {
+            let (previous, next) = column_rename();
+            let mut answers = flags(&[], &["users.email=mail"], &[], &[], &[], &[]);
+
+            let hints = collect_rename_hints(&previous, &next, &mut answers, None).unwrap();
+
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                ["rename column users.email to mail"]
+            );
+        }
+
+        #[test]
+        fn a_drop_flag_drops_a_column_without_a_terminal() {
+            let (previous, next) = column_rename();
+            let mut answers = flags(&[], &[], &[], &[], &["users.email"], &[]);
+
+            let hints = collect_rename_hints(&previous, &next, &mut answers, None).unwrap();
+
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                ["drop column users.email", "add column users.mail"]
+            );
+        }
+
+        #[test]
+        fn a_rename_flag_renames_a_table_without_a_terminal() {
+            let previous = schema(vec![table(0, "users", &["email"], &[])]);
+            let next = schema(vec![table(0, "accounts", &["email"], &[])]);
+            // The primary key's index is named after the table, so it is a question too.
+            let mut answers = flags(
+                &["users=accounts"],
+                &[],
+                &["users.index_users_by_id=index_accounts_by_id"],
+                &[],
+                &[],
+                &[],
+            );
+
+            let hints = collect_rename_hints(&previous, &next, &mut answers, None).unwrap();
+
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                [
+                    "rename table users to accounts",
+                    "rename index users.index_users_by_id to index_accounts_by_id"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_rename_flag_renames_an_index_without_a_terminal() {
+            let previous = schema(vec![table(0, "users", &["email"], &["by_email"])]);
+            let next = schema(vec![table(0, "users", &["email"], &["by_mail"])]);
+            let mut answers = flags(&[], &[], &["users.by_email=by_mail"], &[], &[], &[]);
+
+            let hints = collect_rename_hints(&previous, &next, &mut answers, None).unwrap();
+
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                ["rename index users.by_email to by_mail"]
+            );
+        }
+
+        #[test]
+        fn a_missing_answer_without_a_terminal_is_an_error_that_names_the_flags() {
+            let previous = schema(vec![
+                table(0, "users", &["email", "name"], &[]),
+                table(1, "orders", &["total"], &[]),
+            ]);
+            let next = schema(vec![
+                table(0, "users", &["mail", "name"], &[]),
+                table(1, "orders", &["sum"], &[]),
+            ]);
+            let mut answers = flags(&[], &["users.email=mail"], &[], &[], &[], &[]);
+
+            let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert!(err.contains("without a terminal"), "{err}");
+            assert!(!err.contains("users.email"), "{err}");
+            assert!(
+                err.contains("--rename-column orders.total=sum, or --drop-column orders.total"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn a_flag_that_names_nothing_without_a_terminal_is_an_error() {
+            let (previous, next) = column_rename();
+            let mut answers = flags(
+                &[],
+                &["users.email=mail", "users.ghost=mail"],
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+
+            let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert!(err.contains("--rename-column users.ghost=mail"), "{err}");
+            assert!(!err.contains("--rename-column users.email=mail"), "{err}");
+        }
+
+        #[test]
+        fn a_misspelled_flag_is_reported_with_the_question_it_was_meant_for() {
+            let (previous, next) = column_rename();
+            let mut answers = flags(&[], &["users.emial=mail"], &[], &[], &[], &[]);
+
+            let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert!(err.contains("--rename-column users.email=mail"), "{err}");
+            assert!(err.contains("--rename-column users.emial=mail"), "{err}");
+        }
+
+        #[test]
+        fn a_rename_flag_for_a_name_that_is_not_new_is_an_error() {
+            let (previous, next) = column_rename();
+            let mut answers = flags(&[], &["users.email=nope"], &[], &[], &[], &[]);
+
+            let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert!(err.contains("--rename-column users.email=nope"), "{err}");
+        }
+
+        #[test]
+        fn the_terminal_is_asked_only_what_the_flags_leave_open() {
+            let previous = schema(vec![table(0, "users", &["email", "name"], &[])]);
+            let next = schema(vec![table(0, "users", &["mail", "label"], &[])]);
+            let mut answers = flags(&[], &["users.email=mail"], &[], &[], &[], &[]);
+            let mut asked = Vec::new();
+            let mut ask = |question: &Question| {
+                asked.push(question.missing.clone());
+                Ok(Answer::Rename(0))
+            };
+
+            let hints =
+                collect_rename_hints(&previous, &next, &mut answers, Some(&mut ask)).unwrap();
+
+            assert_eq!(asked, ["name"]);
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                [
+                    "rename column users.email to mail",
+                    "rename column users.name to label"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_prompt_is_an_error_that_names_the_flags() {
+            let (previous, next) = column_rename();
+            let mut answers = Answers::default();
+            let mut ask = |_: &Question| Err(anyhow::anyhow!("unexpected end of input"));
+
+            let err = format!(
+                "{:#}",
+                collect_rename_hints(&previous, &next, &mut answers, Some(&mut ask))
+                    .err()
+                    .unwrap()
+            );
+
+            assert!(err.contains("--drop-column users.email"), "{err}");
+            assert!(err.contains("unexpected end of input"), "{err}");
+        }
+
+        #[test]
+        fn no_questions_need_no_answers_and_no_terminal() {
+            let both = schema(vec![table(0, "users", &["email"], &["by_email"])]);
+            let mut answers = Answers::default();
+
+            let hints = collect_rename_hints(&both, &both, &mut answers, None).unwrap();
+
+            assert!(describe(&both, &both, &hints).is_empty());
+        }
     }
 }

@@ -8,6 +8,14 @@ pub(crate) fn redact_url_password(url: &str) -> String {
         .unwrap_or_else(|_| url.to_string())
 }
 
+/// Whether prompts can be answered: the prompts are drawn on stderr and
+/// answered on stdin, so both must be a terminal.
+pub(crate) fn is_interactive() -> bool {
+    use std::io::IsTerminal;
+
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
 /// Connect to a database without any models registered; migration commands
 /// only need the driver's migration tracking table.
 pub(crate) async fn connect(url: &str) -> anyhow::Result<toasty::Db> {

@@ -144,14 +144,36 @@ you rename a `users` table to `accounts`, the CLI prompts:
 
 ```text
 Table "users" is missing
-> Drop "users" ✖
-  Rename "users" → "accounts"
+  Drop "users" ✖
+> Rename "users" → "accounts"
 ```
 
 Choosing the rename option generates an `ALTER TABLE ... RENAME` statement
 instead of a `DROP TABLE` followed by a `CREATE TABLE`. Index names include the
 table's name, so each of the table's other indices is dropped and created again
 under its new name. The primary key is part of the table and needs no statement.
+
+The selection opens on the first rename. Choosing to drop asks for a
+confirmation that defaults to no, since the dropped data is lost.
+
+Each question can also be answered with a flag, which lets `generate` run
+without a terminal, for example in a script:
+
+```bash
+toasty migrate generate --rename-table users=accounts
+toasty migrate generate --rename-column users.email=mail --drop-column users.nickname
+```
+
+`--rename-table`, `--rename-column` and `--rename-index` take `old=new`;
+`--drop-table`, `--drop-column` and `--drop-index` take the name. A column or
+an index is named `table.name`, with the table's name in the previous snapshot.
+Each flag can be repeated. Without a terminal, `generate` never answers a
+question by itself: a question no flag answers is an error that lists the flags
+that would answer it, and a flag that names nothing in the diff is an error
+too.
+
+`migrate drop` without `--name` or `--latest`, and `migrate reset` without
+`-y`, also need a terminal and fail without one.
 
 ## Applying migrations
 
