@@ -324,10 +324,11 @@ impl<'a> BuildModelFilters<'a> {
 
     /// Returns `true` when `fields` include every field of some unique index
     /// (including the primary key), meaning the field set identifies at most
-    /// one record.
+    /// one record. A partial unique index does not count: it enforces
+    /// uniqueness only among the rows its filter admits.
     fn covers_unique_index(&self, fields: &[usize]) -> bool {
         self.model.indices.iter().any(|index| {
-            (index.unique || index.primary_key)
+            ((index.unique && !index.is_partial()) || index.primary_key)
                 && index
                     .fields
                     .iter()
@@ -337,6 +338,14 @@ impl<'a> BuildModelFilters<'a> {
 
     fn find_index(&self, fields: &[usize]) -> Option<&'a Index> {
         for index in &self.model.indices {
+            // A lookup by these fields alone does not imply a partial index's
+            // predicate, so the database cannot serve it from that index,
+            // and a `get_by_*` over a partial unique index could match
+            // several rows. Partial indexes generate no by-field methods.
+            if index.is_partial() {
+                continue;
+            }
+
             if index.fields.len() < fields.len() {
                 continue;
             }

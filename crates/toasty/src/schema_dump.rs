@@ -20,7 +20,14 @@ pub const DUMP_SCHEMA_ENV: &str = "TOASTY_DUMP_SCHEMA";
 pub const DUMP_TABLE_NAME_PREFIX_ENV: &str = "TOASTY_DUMP_TABLE_NAME_PREFIX";
 
 /// Version of the JSON envelope written by the dump constructor.
-pub const SCHEMA_DUMP_VERSION: u32 = 1;
+///
+/// Version 2 is this fork's: its schema carries `db::Index::filter` (partial
+/// indexes), and later fork-only fields such as `db::Table::schema` ride on the
+/// same version. The schema types accept unknown fields, so a version 1 CLI
+/// (upstream `toasty-cli`) would decode the dump, drop the filter and generate
+/// the index without its `WHERE`. A different version makes it refuse the dump
+/// instead.
+pub const SCHEMA_DUMP_VERSION: u32 = 2;
 
 /// The JSON envelope exchanged between the schema-dump constructor and the
 /// `toasty` CLI.

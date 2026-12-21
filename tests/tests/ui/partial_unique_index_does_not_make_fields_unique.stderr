@@ -1,0 +1,14 @@
+error[E0599]: no associated function or constant named `get_by_owner_and_name` found for struct `Token` in the current scope
+  --> tests/ui/partial_unique_index_does_not_make_fields_unique.rs:21:20
+   |
+ 9 | struct Token {
+   | ------------ associated function or constant `get_by_owner_and_name` not found for this struct
+...
+21 |     let _ = Token::get_by_owner_and_name(db, 1, "ci").await;
+   |                    ^^^^^^^^^^^^^^^^^^^^^ associated function or constant not found in `Token`
+   |
+help: there is an associated function `delete_by_owner_and_name` with a similar name
+   |
+21 -     let _ = Token::get_by_owner_and_name(db, 1, "ci").await;
+21 +     let _ = Token::delete_by_owner_and_name(db, 1, "ci").await;
+   |
