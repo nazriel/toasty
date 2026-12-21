@@ -293,7 +293,11 @@ fn ask_next_rename(
 /// alone, so declaration changes must not show up in the diff. Comments follow
 /// tables and columns across renames via `rename_hints`, and anything absent
 /// from `previous` gets no comment.
-fn carry_comments(previous: &Schema, next: &mut Schema, rename_hints: &diff::RenameHints) {
+pub(super) fn carry_comments(
+    previous: &Schema,
+    next: &mut Schema,
+    rename_hints: &diff::RenameHints,
+) {
     for table in &mut next.tables {
         table.comment = None;
         for column in &mut table.columns {
@@ -373,6 +377,66 @@ fn ask_rename(question: &Question) -> Result<Answer> {
     }
 }
 
+/// Writes a migration's SQL file and its snapshot, adds the history entry and
+/// saves the history, numbering all three as the config says. Returns the
+/// migration file's name.
+///
+/// This is the one place that lays a migration down on disk, shared by
+/// `generate` and `new`, so a hand-written step is indistinguishable from a
+/// generated one. The directories must exist.
+pub(super) fn write_migration(
+    project: &Project,
+    history: &mut History,
+    name: Option<&str>,
+    sql: &str,
+    snapshot: &str,
+) -> Result<String> {
+    let migration_prefix = match project.config.migration.prefix_style {
+        crate::MigrationPrefixStyle::Sequential => {
+            format!("{:04}", history.next_migration_number())
+        }
+        crate::MigrationPrefixStyle::Timestamp => {
+            jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S").to_string()
+        }
+    };
+    let snapshot_name = format!("{migration_prefix}_snapshot.toml");
+    let snapshot_path = project.snapshots_dir().join(&snapshot_name);
+
+    let migration_name = format!("{}_{}.sql", migration_prefix, name.unwrap_or("migration"));
+    let migration_path = project.migrations_dir().join(&migration_name);
+
+    history.add_entry(HistoryEntry {
+        // Some databases only supported signed 64-bit integers.
+        id: rand::rng().random_range(0..i64::MAX) as u64,
+        name: migration_name.clone(),
+        snapshot_name: snapshot_name.clone(),
+        checksum: None,
+    });
+
+    std::fs::write(&migration_path, sql)?;
+    println!(
+        "  {} {}",
+        style("✓").green().bold(),
+        style(format!("Created migration file: {}", migration_name)).dim()
+    );
+
+    std::fs::write(&snapshot_path, snapshot)?;
+    println!(
+        "  {} {}",
+        style("✓").green().bold(),
+        style(format!("Created snapshot: {}", snapshot_name)).dim()
+    );
+
+    history.save(project.history_file_path())?;
+    println!(
+        "  {} {}",
+        style("✓").green().bold(),
+        style("Updated migration history").dim()
+    );
+
+    Ok(migration_name)
+}
+
 impl GenerateCommand {
     pub(crate) fn run(self, project: &Project) -> Result<()> {
         println!();
@@ -440,55 +504,14 @@ impl GenerateCommand {
             return Ok(());
         };
 
-        let migration_prefix = match project.config.migration.prefix_style {
-            crate::MigrationPrefixStyle::Sequential => {
-                format!("{:04}", history.next_migration_number())
-            }
-            crate::MigrationPrefixStyle::Timestamp => {
-                jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S").to_string()
-            }
-        };
-        let snapshot_name = format!("{migration_prefix}_snapshot.toml");
-        let snapshot_path = project.snapshots_dir().join(&snapshot_name);
-
-        let migration_name = format!(
-            "{}_{}.sql",
-            migration_prefix,
-            self.name.as_deref().unwrap_or("migration")
-        );
-        let migration_path = project.migrations_dir().join(&migration_name);
-
-        history.add_entry(HistoryEntry {
-            // Some databases only supported signed 64-bit integers.
-            id: rand::rng().random_range(0..i64::MAX) as u64,
-            name: migration_name.clone(),
-            snapshot_name: snapshot_name.clone(),
-            checksum: None,
-        });
-
-        let snapshot = generated.snapshot.to_toml_string()?;
-        let migration = generated.migration;
-        let Migration::Sql(sql) = migration;
-        std::fs::write(&migration_path, format!("{sql}\n"))?;
-        println!(
-            "  {} {}",
-            style("✓").green().bold(),
-            style(format!("Created migration file: {}", migration_name)).dim()
-        );
-
-        std::fs::write(&snapshot_path, snapshot)?;
-        println!(
-            "  {} {}",
-            style("✓").green().bold(),
-            style(format!("Created snapshot: {}", snapshot_name)).dim()
-        );
-
-        history.save(&history_path)?;
-        println!(
-            "  {} {}",
-            style("✓").green().bold(),
-            style("Updated migration history").dim()
-        );
+        let Migration::Sql(sql) = generated.migration;
+        let migration_name = write_migration(
+            project,
+            &mut history,
+            self.name.as_deref(),
+            &format!("{sql}\n"),
+            &generated.snapshot.to_toml_string()?,
+        )?;
 
         println!();
         println!(

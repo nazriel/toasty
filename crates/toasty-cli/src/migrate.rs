@@ -5,6 +5,7 @@ mod drop;
 #[cfg(test)]
 mod fixtures;
 mod generate;
+mod new;
 mod reset;
 mod snapshot;
 
@@ -26,6 +27,9 @@ enum MigrateSubcommand {
     /// Generate a new migration from schema changes
     Generate(generate::GenerateCommand),
 
+    /// Create a migration to write by hand, for SQL the models do not imply
+    New(new::NewCommand),
+
     /// Apply pending migrations to the database
     Apply(apply::ApplyCommand),
 
@@ -43,6 +47,7 @@ impl MigrateCommand {
     pub(crate) async fn run(self, project: &Project) -> Result<()> {
         match self.subcommand {
             MigrateSubcommand::Generate(cmd) => cmd.run(project),
+            MigrateSubcommand::New(cmd) => cmd.run(project),
             MigrateSubcommand::Apply(cmd) => cmd.run(project).await,
             MigrateSubcommand::Reset(cmd) => cmd.run(project).await,
             MigrateSubcommand::Drop(cmd) => cmd.run(project),

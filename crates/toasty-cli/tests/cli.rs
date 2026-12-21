@@ -158,6 +158,70 @@ fn generate_and_apply_bin_package() {
 }
 
 #[test]
+fn new_writes_a_hand_written_migration_that_applies_as_a_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_project(dir.path(), true);
+
+    let output = toasty(
+        dir.path(),
+        &[
+            "migrate", "generate", "--flavor", "sqlite", "--name", "init",
+        ],
+    );
+    assert_success(&output);
+
+    let output = toasty(
+        dir.path(),
+        &["migrate", "new", "backfill", "--flavor", "sqlite"],
+    );
+    let stdout = assert_success(&output);
+    assert!(stdout.contains("0001_backfill.sql"), "{stdout}");
+
+    // Only a comment, and the previous snapshot under the next number.
+    let sql = fs::read_to_string(dir.path().join("toasty/migrations/0001_backfill.sql")).unwrap();
+    assert!(
+        sql.lines().all(|line| line.starts_with("--")),
+        "the placeholder holds no SQL: {sql}"
+    );
+    let snapshots = dir.path().join("toasty/snapshots");
+    assert_eq!(
+        fs::read_to_string(snapshots.join("0001_snapshot.toml")).unwrap(),
+        fs::read_to_string(snapshots.join("0000_snapshot.toml")).unwrap(),
+    );
+    let history = fs::read_to_string(dir.path().join("toasty/history.toml")).unwrap();
+    assert!(history.contains("0001_backfill.sql"), "{history}");
+
+    // The untouched placeholder applies and is recorded like any migration.
+    let url = format!("sqlite:{}", dir.path().join("app.db").display());
+    let output = toasty(dir.path(), &["migrate", "apply", "--url", &url]);
+    let stdout = assert_success(&output);
+    assert!(stdout.contains("Applied: 0001_backfill.sql"), "{stdout}");
+
+    // A model change belongs in `generate`; `new` refuses and writes nothing.
+    let main = fs::read_to_string(dir.path().join("src/main.rs")).unwrap();
+    fs::write(
+        dir.path().join("src/main.rs"),
+        main.replace(
+            "pub email: String,",
+            "pub email: String,\n\n    pub name: Option<String>,",
+        ),
+    )
+    .unwrap();
+    let output = toasty(
+        dir.path(),
+        &["migrate", "new", "another", "--flavor", "sqlite"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("toasty migrate generate"), "{stderr}");
+    assert!(
+        !dir.path()
+            .join("toasty/migrations/0002_another.sql")
+            .exists()
+    );
+}
+
+#[test]
 fn generate_lib_package_via_cdylib() {
     let dir = tempfile::tempdir().unwrap();
     scaffold_project(dir.path(), false);

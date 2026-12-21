@@ -51,6 +51,7 @@ cargo install toasty-cli --no-default-features --features postgresql
 | Command | What it does |
 |---|---|
 | `migrate generate` | Diffs the current schema against the last snapshot and writes a SQL migration file |
+| `migrate new <name>` | Writes an empty migration for SQL the models do not imply, such as a trigger or a virtual table |
 | `migrate apply` | Runs pending migrations against the database |
 | `migrate snapshot` | Prints the current schema as TOML |
 | `migrate drop` | Removes a migration from history and deletes its files |
@@ -68,7 +69,7 @@ so each workspace member keeps its own migration history.
 
 ### How the CLI reads your schema
 
-`migrate generate` and `migrate snapshot` build your package in the `dev`
+`migrate generate`, `migrate new` and `migrate snapshot` build your package in the `dev`
 profile — a bin target if the package has one, otherwise the lib compiled as
 a `cdylib` — and run the artifact with the `TOASTY_DUMP_SCHEMA` environment
 variable set. A constructor inside `toasty` sees the variable, writes the
@@ -174,6 +175,48 @@ too.
 
 `migrate drop` without `--name` or `--latest`, and `migrate reset` without
 `-y`, also need a terminal and fail without one.
+
+## Writing a migration by hand
+
+Some SQL cannot be declared on a model: a trigger, a backfill, a column default
+Toasty does not generate, or a SQLite virtual table such as a full-text index.
+`migrate generate` has nothing to write for these, because the models did not
+change. Create the migration with `migrate new` and write the SQL in it:
+
+```bash
+toasty migrate new add_article_search --flavor sqlite
+```
+
+The command writes the next numbered migration file, a snapshot equal to the
+previous one under the same number, and the history entry, the same three
+things `generate` writes. The file holds only a comment, so one that nobody
+edited applies as a no-op. Open it and write the SQL, separating statements
+with `-- #[toasty::breakpoint]` lines (a trigger body contains `;`, so the
+driver cannot split on semicolons):
+
+```sql
+CREATE VIRTUAL TABLE article_search USING fts5(title, body, content='articles', content_rowid='id');
+-- #[toasty::breakpoint]
+CREATE TRIGGER articles_after_insert AFTER INSERT ON articles BEGIN
+    INSERT INTO article_search(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
+```
+
+`migrate new` builds your package and reads its schema as `generate` does, so
+it takes the same `--flavor` and `--bin` flags. It refuses to run when the
+models differ from the latest snapshot and tells you to run `migrate generate`
+first, so a change to the models is never hidden in a hand-written step. It
+asks no questions and works without a terminal.
+
+Because the snapshot is copied unchanged, the next `generate` diffs against a
+schema that does not know about the hand-written objects. That is correct as
+long as the models do not declare them, and they cannot. A hand-written
+migration can also change what the models declare (for example, an index the
+models list); then the snapshot no longer matches the database, and
+[the migration ladder](#testing-migrations) reports the difference. Use
+`generate` for that kind of change.
+
+Query a virtual table with [raw SQL](raw-sql.md#virtual-tables-and-full-text-search).
 
 ## Applying migrations
 
