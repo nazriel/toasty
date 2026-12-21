@@ -36,6 +36,15 @@ impl Migration {
     }
 
     /// Returns individual SQL statements by splitting on breakpoint markers.
+    ///
+    /// A chunk that holds no SQL, only whitespace and `--` comment lines, is
+    /// not a statement and is left out: a driver would send it to the
+    /// database as an empty query, which some databases reject. A chunk that
+    /// holds SQL together with comments is returned as it is.
+    ///
+    /// Only whole lines starting with `--` count as comments. A `/* */` block
+    /// comment, or a `--` that continues a multi-line string literal, makes
+    /// the chunk count as SQL.
     pub fn statements(&self) -> Vec<&str> {
         match self {
             Migration::Sql(sql) => split_on_breakpoints(sql),
@@ -50,7 +59,8 @@ const BREAKPOINT: &str = "-- #[toasty::breakpoint]";
 ///
 /// Neither the line ending before a marker nor the marker's own line ending
 /// belongs to a statement, whether it is `\n` or `\r\n`. Pieces that hold
-/// only whitespace, such as the one after a trailing marker, are dropped.
+/// no SQL, such as the one after a trailing marker or one of only comments,
+/// are dropped.
 fn split_on_breakpoints(sql: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     let mut statement_start = 0;
@@ -68,8 +78,17 @@ fn split_on_breakpoints(sql: &str) -> Vec<&str> {
     }
 
     statements.push(&sql[statement_start..]);
-    statements.retain(|s| !s.trim().is_empty());
+    statements.retain(|s| has_sql(s));
     statements
+}
+
+/// Returns `true` if `chunk` has a line that is neither blank nor a `--`
+/// comment.
+fn has_sql(chunk: &str) -> bool {
+    chunk.lines().any(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with("--")
+    })
 }
 
 fn strip_line_ending(s: &str) -> &str {
