@@ -23,7 +23,10 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use toasty_core::{
     Result, Schema,
-    driver::{Capability, ConnectContext, Connection, Driver, ExecResponse, Operation},
+    driver::{
+        Capability, ConnectContext, Connection, Driver, ExecResponse, Operation,
+        operation::Transaction,
+    },
     schema::db::{AppliedMigration, Migration},
 };
 
@@ -43,6 +46,10 @@ struct MockState {
     exec_fail_tokens: AtomicU32,
     /// Each token makes one `exec` panic once the inner driver is done.
     exec_panic_tokens: AtomicU32,
+    /// Each token makes one `COMMIT` fail without reaching the inner driver.
+    commit_fail_tokens: AtomicU32,
+    /// How many `ROLLBACK`s were attempted.
+    rollbacks: AtomicU32,
     connects: AtomicU32,
 }
 
@@ -112,6 +119,21 @@ impl Connection for MockConnection {
             return Err(toasty_core::Error::connection_lost(std::io::Error::other(
                 "mock exec failure",
             )));
+        }
+        if let Operation::Transaction(tx) = &op {
+            if matches!(tx, Transaction::Rollback) {
+                self.state.rollbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            if matches!(tx, Transaction::Commit)
+                && self.state.commit_fail_tokens.load(Ordering::Relaxed) > 0
+            {
+                self.state
+                    .commit_fail_tokens
+                    .fetch_sub(1, Ordering::Relaxed);
+                return Err(toasty_core::Error::driver_operation_failed(
+                    std::io::Error::other("mock transaction failure"),
+                ));
+            }
         }
         let response = self.inner.exec(schema, op).await;
         if self.state.exec_panic_tokens.load(Ordering::Relaxed) > 0 {
@@ -641,6 +663,39 @@ async fn statement_queued_behind_a_panicked_operation_is_connection_lost() {
     let connects_before = state.connects.load(Ordering::Relaxed);
     assert!(User::all().exec(&mut db).await.unwrap().is_empty());
     assert_eq!(state.connects.load(Ordering::Relaxed), connects_before + 1);
+}
+
+/// A plan the engine wraps in its own transaction, whose `COMMIT` fails:
+/// the engine rolls back, returns the commit's error, and the connection,
+/// outside any transaction again, stays in the pool without the batch's rows.
+#[tokio::test(start_paused = true)]
+async fn failed_plan_commit_is_rolled_back() {
+    let (mut db, state) = build_db(1, None, false).await;
+    let mut conn = db.connection().await.unwrap();
+    let connects = state.connects.load(Ordering::Relaxed);
+    let rollbacks = state.rollbacks.load(Ordering::Relaxed);
+
+    state.commit_fail_tokens.store(1, Ordering::Relaxed);
+    let err = toasty::batch((
+        toasty::create!(User {
+            name: "alice",
+            age: 30
+        }),
+        toasty::create!(User {
+            name: "bob",
+            age: 30
+        }),
+    ))
+    .exec(&mut conn)
+    .await
+    .unwrap_err();
+    assert!(!err.is_connection_lost(), "got {err}");
+    assert_eq!(state.commit_fail_tokens.load(Ordering::Relaxed), 0);
+    assert_eq!(state.rollbacks.load(Ordering::Relaxed), rollbacks + 1);
+    drop(conn);
+
+    assert!(User::all().exec(&mut db).await.unwrap().is_empty());
+    assert_eq!(state.connects.load(Ordering::Relaxed), connects);
 }
 
 /// A statement that panics while its caller polls it is returned to the
