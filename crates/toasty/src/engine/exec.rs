@@ -126,9 +126,10 @@ impl Engine {
             tracing::trace!("committing plan transaction");
             if let Err(e) = exec.connection.exec(&self.schema, commit.into()).await {
                 tracing::debug!(error = %e, "committing plan transaction failed");
-                // The commit may have left the transaction open, and the
-                // connection goes back to its pool. Best effort, as above:
-                // the commit's error is the one returned.
+                // The commit may have left the transaction open. Best effort,
+                // as above: the commit's error is the one returned, and the
+                // pool discards a connection that is still inside the
+                // transaction.
                 let _ = exec.connection.exec(&self.schema, rollback.into()).await;
                 return Err(e);
             }
