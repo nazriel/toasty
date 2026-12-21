@@ -295,6 +295,31 @@ lists the differences from a `db::Schema`, such as `snapshot.schema` or
 `db.schema().db`. Reading the schema back is supported on SQLite; other
 drivers return an `unsupported_feature` error.
 
+### Virtual tables
+
+`DatabaseSchema::read` leaves out SQLite virtual tables (`CREATE VIRTUAL
+TABLE`) and the shadow tables SQLite keeps for them, such as the `_data`,
+`_idx`, `_content`, `_docsize` and `_config` tables of an `fts5` index. No
+model declares them, so the ladder reports no difference for a migration that
+creates one. Shadow tables are found with `pragma table_list`, which marks
+them `shadow` (SQLite 3.37 and later), not by their names: a table you create
+that merely ends in `_data` is still compared.
+
+What was left out is in `DatabaseSchema::skipped`, so a test can assert that
+the virtual table exists:
+
+```rust,ignore
+use toasty::migration::{DatabaseSchema, SkippedTableKind};
+
+let schema = DatabaseSchema::read(&db).await?;
+let search = schema.skipped_table("article_search").expect("the search index exists");
+assert_eq!(search.kind, SkippedTableKind::Virtual);
+```
+
+If the SQLite build does not have the virtual table's module compiled in
+(FTS5 is in the bundled build), SQLite reports its shadow tables as ordinary
+tables and they appear as unexpected tables.
+
 ## Inspecting the current schema
 
 Print the schema snapshot derived from your current model definitions:
