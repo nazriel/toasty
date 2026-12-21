@@ -1,5 +1,8 @@
-use super::{IntoStatement, Statement};
-use crate::{Executor, Result, schema::Load};
+use super::{IntoStatement, List, Statement};
+use crate::{
+    Executor, Result,
+    schema::{Load, Model},
+};
 use std::marker::PhantomData;
 use toasty_core::stmt;
 
@@ -11,7 +14,8 @@ use toasty_core::stmt;
 /// The type parameter `T` is the **returning type**, not the model being
 /// deleted. `Query::delete` produces `Delete<()>`;
 /// [`affected_count`](Delete::affected_count) turns it into `Delete<u64>`,
-/// which returns the number of deleted records. Deletes never return the
+/// which returns the number of deleted records, and
+/// [`returning`](Delete::returning) into `Delete<List<M>>`, which returns the
 /// removed records themselves.
 ///
 /// # Bounded deletes
@@ -100,11 +104,16 @@ impl Delete<()> {
     /// `affected_count()` takes no arguments, so a counted delete composes
     /// with [`toasty::batch`](crate::batch) like any other statement.
     ///
-    /// Counted deletes require a driver that reports exact delete counts, and
-    /// the delete must not expand into other writes (for example, cascading
-    /// deletes of `has_many` children) or carry a condition. Otherwise
-    /// execution returns an [`unsupported_feature`](crate::Error::is_unsupported_feature)
-    /// error before anything is written.
+    /// An unbounded delete is counted whatever its shape: one that expands
+    /// into other writes (for example, cascading deletes of `has_many`
+    /// children), filters through a relation or carries a condition counts
+    /// the records removed from the target model's table. A bounded delete
+    /// that is also counted keeps the bounded-delete restrictions.
+    ///
+    /// Counted deletes require a driver that reports exact delete counts.
+    /// Otherwise execution returns an
+    /// [`unsupported_feature`](crate::Error::is_unsupported_feature) error
+    /// before anything is written.
     ///
     /// # Examples
     ///
@@ -131,6 +140,63 @@ impl Delete<()> {
     /// ```
     pub fn affected_count(mut self) -> Delete<u64> {
         self.untyped.returning = Some(stmt::Returning::Count);
+
+        Delete {
+            untyped: self.untyped,
+            _p: PhantomData,
+        }
+    }
+
+    /// Return the records this delete removes, with the values they had when
+    /// they were removed, instead of `()`.
+    ///
+    /// `M` is the model the delete removes records of. A query's delete does
+    /// not carry its model in its type, so name it:
+    /// `.delete().returning::<User>()`. The records come from the delete
+    /// statement itself, so a delete that matches nothing returns an empty
+    /// list.
+    ///
+    /// This needs `DELETE ... RETURNING`. SQLite and PostgreSQL support it;
+    /// on MySQL, MariaDB and DynamoDB execution returns an
+    /// [`unsupported_feature`](crate::Error::is_unsupported_feature) error
+    /// and removes nothing. Use [`affected_count`](Delete::affected_count)
+    /// where only the number is needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `M` is not the model this delete removes records of.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// # #[derive(Debug, toasty::Model)]
+    /// # struct User {
+    /// #     #[key]
+    /// #     id: i64,
+    /// #     name: String,
+    /// # }
+    /// # let driver = toasty_driver_sqlite::Sqlite::in_memory();
+    /// # let mut db = toasty::Db::builder().models(toasty::models!(User)).build(driver).await.unwrap();
+    /// # db.push_schema().await.unwrap();
+    /// # User::create().id(1).name("Alice").exec(&mut db).await.unwrap();
+    /// let removed: Vec<User> = User::filter(User::fields().id().eq(1))
+    ///     .delete()
+    ///     .returning::<User>()
+    ///     .exec(&mut db)
+    ///     .await
+    ///     .unwrap();
+    /// assert_eq!(removed[0].name, "Alice");
+    /// # });
+    /// ```
+    pub fn returning<M: Model>(mut self) -> Delete<List<M>> {
+        assert!(
+            self.untyped.from.model_id() == Some(M::id()),
+            "the delete does not remove `{}` records",
+            std::any::type_name::<M>()
+        );
+
+        self.untyped.returning = Some(stmt::Returning::Model { include: vec![] });
 
         Delete {
             untyped: self.untyped,

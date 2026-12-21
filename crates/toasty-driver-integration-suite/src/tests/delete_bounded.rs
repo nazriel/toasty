@@ -372,8 +372,8 @@ pub async fn bounded_delete_rejects_offset(t: &mut Test) -> Result<()> {
     Ok(())
 }
 
-/// A delete that Toasty expands into cascading writes cannot be bounded or
-/// counted: the bound and count would not describe one statement.
+/// A delete that Toasty expands into cascading writes cannot be bounded: the
+/// bound would not describe one statement. Unbounded, it is still counted.
 #[driver_test(
     id(ID),
     requires(and(bounded_delete, delete_count)),
@@ -397,16 +397,13 @@ pub async fn bounded_delete_rejects_cascade(t: &mut Test) -> Result<()> {
         .unwrap_err();
     assert!(err.is_unsupported_feature(), "unexpected error: {err}");
 
-    let err = User::all()
-        .delete()
-        .affected_count()
-        .exec(&mut db)
-        .await
-        .unwrap_err();
-    assert!(err.is_unsupported_feature(), "unexpected error: {err}");
-
     assert!(t.log().is_empty());
     assert_struct!(User::all().exec(&mut db).await?, [{ name: "Alice" }]);
+
+    // The fork counts an unbounded delete of any shape, cascades included:
+    // the count is the users the delete removed (ADR-1008 D6).
+    let deleted = User::all().delete().affected_count().exec(&mut db).await?;
+    assert_eq!(deleted, 1);
     Ok(())
 }
 

@@ -217,6 +217,18 @@ impl stmt::Visit for Verify<'_, '_> {
 
         self.verify_bounded_or_counted_delete(i);
 
+        // Reading the removed records back needs `DELETE ... RETURNING`. A
+        // counted delete is served from the affected-row count instead.
+        if let Some(returning) = &i.returning
+            && !matches!(returning, stmt::Returning::Count)
+            && !self.capability.returning_from_delete
+        {
+            self.record(Error::unsupported_feature(format!(
+                "{} does not support returning deleted records (`.delete().returning()`)",
+                self.capability.driver_name
+            )));
+        }
+
         VerifyExpr {
             schema: self.schema,
             model: i.from.model_id_unwrap(),
@@ -311,7 +323,8 @@ impl Verify<'_, '_> {
     /// Reject bounded (`LIMIT`) and counted (`Returning::Count`) deletes that
     /// the driver or the first-version contract cannot honor, before anything
     /// is written. Shapes that only show up after lowering (cascading writes,
-    /// relation-traversing filters) are rejected by the planner.
+    /// relation-traversing filters) are rejected by the planner, for bounded
+    /// deletes only.
     fn verify_bounded_or_counted_delete(&mut self, i: &stmt::Delete) {
         let bounded = i.is_bounded();
         let counted = i.is_counted();
@@ -341,7 +354,12 @@ impl Verify<'_, '_> {
             return;
         }
 
-        if let stmt::Source::Model(model) = &i.from
+        // An unbounded counted delete may take any shape: the planner counts
+        // the rows the delete removed from the target table, through a
+        // relation or under a condition too. A bound must describe one
+        // statement over the target table, so bounded deletes reject both.
+        if bounded
+            && let stmt::Source::Model(model) = &i.from
             && model.via.is_some()
         {
             self.record(Error::unsupported_feature(format!(
@@ -350,7 +368,7 @@ impl Verify<'_, '_> {
             return;
         }
 
-        if i.condition.is_some() {
+        if bounded && i.condition.is_some() {
             self.record(Error::unsupported_feature(format!(
                 "{what} do not support delete conditions"
             )));

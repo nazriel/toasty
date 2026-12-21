@@ -242,8 +242,14 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
     fn plan(&mut self, mut stmt: stmt::Statement) -> Result<()> {
         let mut returning = stmt.take_returning();
 
+        // Only a bound needs the delete to be one statement over the target
+        // table. An unbounded counted delete of any other shape (cascading
+        // writes, a relation-traversing filter) still runs as one DELETE on
+        // the target table beside the statements lowering added, and
+        // `CountRows` reads that DELETE's affected-row count: the records of
+        // the target model it removed.
         if let stmt::Statement::Delete(delete) = &stmt
-            && (delete.is_bounded() || matches!(returning, Some(stmt::Returning::Count)))
+            && delete.is_bounded()
         {
             self.verify_direct_delete(delete)?;
         }
@@ -925,17 +931,14 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
         }
     }
 
-    /// A bounded or counted delete must compile to exactly one driver
-    /// statement over the target table: its bound and count describe that
+    /// A bounded delete must compile to exactly one driver statement over the
+    /// target table: its bound (and its count, when counted) describes that
     /// statement alone. Reject a delete that lowering expanded into other
     /// Toasty writes (cascades, relation cleanup) or whose filter reads other
     /// tables (relation traversal), before anything is written.
     fn verify_direct_delete(&self, delete: &stmt::Delete) -> Result<()> {
-        let what = if delete.is_bounded() {
-            "bounded deletes"
-        } else {
-            "counted deletes"
-        };
+        debug_assert!(delete.is_bounded(), "delete={delete:#?}");
+        let what = "bounded deletes";
 
         // Statements lowering created on this delete's behalf (cascades,
         // relation cleanup) are allocated while it is lowered, so their ids
@@ -1572,9 +1575,9 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
         }
 
         // A `RETURNING` on the write (e.g. a relative `value = value + 1` read
-        // back) means the caller wants the changed rows; otherwise the write
-        // just reports how many rows it touched. Only an UPDATE reads columns
-        // back — a DELETE never has a returning.
+        // back, or a DELETE asked for the records it removed) means the caller
+        // wants the written rows; otherwise the write just reports how many
+        // rows it touched.
         let returning_len = match write.returning() {
             Some(stmt::Returning::Project(stmt::Expr::Record(record))) => record.fields.len(),
             Some(returning) => todo!("unexpected conditional write returning={returning:#?}"),

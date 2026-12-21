@@ -94,6 +94,12 @@ pub struct Capability {
     /// with `unsupported_feature` before anything is written.
     pub delete_count: bool,
 
+    /// SQL: whether the backend accepts `RETURNING` on `DELETE`. When
+    /// `false`, a delete that asks for the removed records
+    /// (`.delete().returning()`) is rejected with `unsupported_feature`
+    /// before anything is written; a counted delete does not need it.
+    pub returning_from_delete: bool,
+
     /// Whether an upsert may target the table's primary key.
     ///
     /// When `false`, the verifier returns `unsupported_feature` before
@@ -730,6 +736,7 @@ impl Capability {
         bounded_delete: true,
         native_delete_limit: false,
         delete_count: true,
+        returning_from_delete: true,
         select_for_update: false,
         returning_from_insert: true,
         returning_from_update: true,
@@ -913,6 +920,7 @@ impl Capability {
         bounded_delete: true,
         native_delete_limit: true,
         delete_count: true,
+        returning_from_delete: false,
         sql: Some(Dialect::Mysql),
         sql_placeholder: Some(SqlPlaceholder::QuestionMark),
         storage_types: StorageTypes::MYSQL,
@@ -1023,6 +1031,7 @@ impl Capability {
         bounded_delete: false,
         native_delete_limit: false,
         delete_count: false,
+        returning_from_delete: false,
         select_for_update: false,
         returning_from_insert: false,
         returning_from_update: false,

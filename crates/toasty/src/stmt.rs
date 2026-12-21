@@ -109,6 +109,7 @@ use std::{fmt, marker::PhantomData};
 /// | Upsert (create or update) | `M` | `M` |
 /// | Upsert with `or_ignore()` | `Option<M>` | `Option<M>` |
 /// | Delete | `()` | `()` |
+/// | Delete with `returning()` | [`List<M>`] | `Vec<M>` |
 /// | Update | `()` | `()` |
 ///
 /// You rarely construct `Statement` directly. Instead, use the [`From`]
