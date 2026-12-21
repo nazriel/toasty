@@ -528,3 +528,141 @@ debug = "line-tables-only"
     let sql = fs::read_to_string(dir.path().join("toasty/migrations/0000_init.sql")).unwrap();
     assert!(sql.contains("CREATE TABLE \"users\""), "{sql}");
 }
+
+/// Models in a library crate: two the app registers, one with a partial
+/// index, and a third the app links but never registers.
+const DEPENDENCY_MODELS: &str = r#"
+#[derive(Debug, toasty::Model)]
+pub struct User {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    #[unique]
+    pub email: String,
+}
+
+#[derive(Debug, toasty::Model)]
+#[index(owner, filter = "archived_at IS NULL")]
+pub struct Post {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub owner: i64,
+
+    pub archived_at: Option<i64>,
+}
+
+#[derive(Debug, toasty::Model)]
+pub struct Comment {
+    #[key]
+    #[auto]
+    pub id: i64,
+
+    pub body: String,
+}
+"#;
+
+/// Scaffolds a workspace of a `models` library and an app that depends on it
+/// and registers `User` and `Post`, as a bin or, with `bin` false, as a lib
+/// only. Returns the app's package name, unique for the same reason as in
+/// [`scaffold_project`].
+fn scaffold_dependency_workspace(root: &Path, bin: bool) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let models = format!("cli-e2e-dep-models-{n}");
+    let app = format!("cli-e2e-dep-app-{n}");
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"models\", \"app\"]\nresolver = \"3\"\n\n\
+         [profile.dev]\ndebug = \"line-tables-only\"\n",
+    )
+    .unwrap();
+    copy_lockfile(root);
+
+    // The member manifests must not each declare their own `[workspace]`.
+    fs::create_dir_all(root.join("models/src")).unwrap();
+    fs::write(
+        root.join("models/Cargo.toml"),
+        manifest(&models, "").replace("[workspace]\n", ""),
+    )
+    .unwrap();
+    fs::write(root.join("models/src/lib.rs"), DEPENDENCY_MODELS).unwrap();
+
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        manifest(
+            &app,
+            &format!("models = {{ package = {models:?}, path = \"../models\" }}"),
+        )
+        .replace("[workspace]\n", ""),
+    )
+    .unwrap();
+    let register = "pub fn models() -> toasty::ModelSet {\n    \
+                    toasty::models!(models::User, models::Post)\n}\n";
+    if bin {
+        fs::write(
+            root.join("app/src/main.rs"),
+            format!(
+                "{register}\nfn main() {{\n    let _ = models();\n    \
+                 panic!(\"user main must not run during schema extraction\");\n}}\n"
+            ),
+        )
+        .unwrap();
+    } else {
+        fs::write(root.join("app/src/lib.rs"), register).unwrap();
+    }
+
+    app
+}
+
+/// Generates the first migration of `app` from the workspace root and
+/// returns its SQL.
+fn generate_for_dependency_models(root: &Path, app: &str) -> String {
+    let output = toasty(
+        root,
+        &[
+            "-p", app, "migrate", "generate", "--flavor", "sqlite", "--name", "init",
+        ],
+    );
+    assert_success(&output);
+
+    fs::read_to_string(root.join("app/toasty/migrations/0000_init.sql")).unwrap()
+}
+
+/// What the models crate's tables must look like in the app's migration. The
+/// dump holds every model linked into the artifact, not only those the app
+/// registers: `Comment` is in it although `models!` never names it.
+fn assert_dependency_models(sql: &str) {
+    assert!(sql.contains("CREATE TABLE \"users\""), "{sql}");
+    assert!(sql.contains("CREATE TABLE \"posts\""), "{sql}");
+    assert!(
+        sql.contains("ON \"posts\" (\"owner\") WHERE archived_at IS NULL"),
+        "the partial index keeps its predicate: {sql}"
+    );
+    assert!(sql.contains("CREATE TABLE \"comments\""), "{sql}");
+}
+
+#[test]
+fn generate_finds_models_defined_in_a_dependency_crate_from_a_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = scaffold_dependency_workspace(dir.path(), true);
+
+    let sql = generate_for_dependency_models(dir.path(), &app);
+
+    assert_dependency_models(&sql);
+}
+
+#[test]
+fn generate_finds_models_defined_in_a_dependency_crate_from_a_lib() {
+    // A lib-only app is built as a `cdylib` and loaded by `__load-cdylib`.
+    let dir = tempfile::tempdir().unwrap();
+    let app = scaffold_dependency_workspace(dir.path(), false);
+
+    let sql = generate_for_dependency_models(dir.path(), &app);
+
+    assert_dependency_models(&sql);
+}
