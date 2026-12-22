@@ -24,6 +24,10 @@
 //!   Profile.user_id IN (SELECT User.id FROM User WHERE User.name = 'alice')
 //!   ```
 //!
+//!   A value reached through an absent related record is absent: `IS NOT
+//!   NULL` moves into the subquery whole, and `IS NULL` is the negation of
+//!   that lifted `IS NOT NULL`.
+//!
 //!   Simplification combines compatible subqueries after this pass, before
 //!   lowering extracts subqueries into separate statements.
 //!
@@ -167,15 +171,24 @@ impl LiftInSubquery<'_> {
 
     /// Push an `IS NOT NULL` guard for each nullable field of the host-side
     /// key expression `lhs`.
+    ///
+    /// A key projected out of an embedded type (a `belongs_to` inside one) is
+    /// always guarded: the key field or an embed around it may be optional,
+    /// and where neither is, the guard changes nothing.
     fn push_key_guards(&self, lhs: &stmt::Expr, guards: &mut Vec<stmt::Expr>) {
         for field in key_fields(lhs) {
-            if let stmt::Expr::Reference(expr_reference @ stmt::ExprReference::Field { .. }) = field
-                && self
-                    .cx
-                    .resolve_expr_reference(expr_reference)
-                    .as_field_unwrap()
-                    .nullable
-            {
+            let nullable = match field {
+                stmt::Expr::Reference(expr_reference @ stmt::ExprReference::Field { .. }) => {
+                    self.cx
+                        .resolve_expr_reference(expr_reference)
+                        .as_field_unwrap()
+                        .nullable
+                }
+                stmt::Expr::Project(_) => true,
+                _ => false,
+            };
+
+            if nullable {
                 guards.push(stmt::Expr::is_not_null(field.clone()));
             }
         }
@@ -196,6 +209,7 @@ impl VisitMut for LiftInSubquery<'_> {
         // Apply lifts pre-children: the rewrites pattern-match on app-
         // level `Reference::Field` to a relation, and the children walk
         // would not introduce relation references that were not there.
+        let mut negate = false;
         let lifted = match expr {
             // Normalization expands `NOT IN` to `Not(InSubquery(..))`, so the
             // lift below fires on the inner membership and keeps the
@@ -216,6 +230,18 @@ impl VisitMut for LiftInSubquery<'_> {
                     &stmt::Expr::is_not_null((*is_null.expr).clone()),
                 )
             }
+            // `.is_none()` is the opposite of `.is_some()`: a value reached
+            // through an absent related record is absent. Lift it as `NOT`
+            // around the lifted `IS NOT NULL`, outside the null-key guard
+            // below, so a row with an absent foreign key matches it. A negated
+            // `IsNull`, which the next hop of a longer path sees, lifts whole.
+            stmt::Expr::IsNull(is_null) if !is_null.negated => {
+                negate = true;
+                try_lift_relation_path_predicate(
+                    &self.cx,
+                    &stmt::Expr::is_not_null((*is_null.expr).clone()),
+                )
+            }
             stmt::Expr::BinaryOp(_)
             | stmt::Expr::Like(_)
             | stmt::Expr::StartsWith(_)
@@ -228,7 +254,11 @@ impl VisitMut for LiftInSubquery<'_> {
 
         if let Some(mut lifted) = lifted {
             self.exclude_nulls(&mut lifted);
-            *expr = lifted;
+            *expr = if negate {
+                stmt::Expr::not(lifted)
+            } else {
+                lifted
+            };
         } else if self.reject_unlifted_relation_path(expr) {
             return;
         }
@@ -681,6 +711,10 @@ fn try_fuse_paired_relations(
 /// (`link.item.state IS Selected`, the guard the typed layer fixes next to
 /// `link.item.state.selected.value == x`). The predicate moves into the
 /// subquery whole, so `IS NOT NULL` stays a test of the related row.
+///
+/// `LiftInSubquery::visit_expr_mut` does not pass a plain `IS NULL` here: it
+/// lifts the `IS NOT NULL` of the same path and negates the result, so a row
+/// without a related record matches `IS NULL`.
 ///
 /// Returns `None` when `expr` is not one of those predicates or its subject
 /// does not walk a relation.

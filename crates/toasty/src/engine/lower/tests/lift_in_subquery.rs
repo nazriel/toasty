@@ -4,7 +4,9 @@
 //! moved out of simplify and into the lowering walk.
 
 use crate as toasty;
-use crate::engine::lower::lift_in_subquery::{lift_in_subquery, try_lift_relation_path_predicate};
+use crate::engine::lower::lift_in_subquery::{
+    LiftInSubquery, lift_in_subquery, try_lift_relation_path_predicate,
+};
 use crate::schema::Model;
 use toasty_core::{
     driver::Capability,
@@ -40,6 +42,20 @@ struct Post {
 
     #[belongs_to(key = user_id, references = id)]
     user: toasty::Deferred<User>,
+}
+
+/// A model with an optional `belongs_to`, whose foreign key is nullable.
+#[allow(dead_code)]
+#[derive(toasty::Model)]
+struct Note {
+    #[key]
+    id: i64,
+
+    #[index]
+    user_id: Option<i64>,
+
+    #[belongs_to(key = user_id, references = id)]
+    user: toasty::Deferred<Option<User>>,
 }
 
 /// Schema with `User` and `Post` models in a `HasMany`/`BelongsTo`
@@ -353,4 +369,84 @@ fn assert_ordering_kept_in_subquery(
         Expr::Reference(stmt::ExprReference::Field { index, .. }) if *index == filter_field
     ));
     assert_eq!(**filter_rhs, Expr::Value(value));
+}
+
+/// `Note.user.name IS NOT NULL` through an optional `belongs_to` lifts to the
+/// guarded membership, and `IS NULL` to its negation, so a note without a user
+/// matches `IS NULL`:
+///
+/// ```text
+/// NOT (user_id IS NOT NULL AND user_id IN (SELECT id FROM user WHERE name IS NOT NULL))
+/// ```
+///
+/// Without the guard (a backend whose membership is two-valued) the negation
+/// wraps the membership alone.
+#[test]
+fn optional_belongs_to_is_null_lifts_as_negated_is_not_null() {
+    let app_schema = app::Schema::from_macro([User::schema(), Post::schema(), Note::schema()])
+        .expect("schema should build from macro");
+    let schema = Builder::new()
+        .build(app_schema, &Capability::SQLITE)
+        .expect("schema should build");
+    let field = |model, name| {
+        schema
+            .app
+            .model(model)
+            .as_root_unwrap()
+            .field_by_name(name)
+            .unwrap()
+            .id
+    };
+    let note_user = field(Note::id(), "user");
+    let note_user_id = field(Note::id(), "user_id");
+    let user_id = field(User::id(), "id");
+    let user_name = field(User::id(), "name");
+
+    let name_of_user = || {
+        Expr::project(
+            Expr::ref_self_field(note_user),
+            Projection::single(user_name.index),
+        )
+    };
+    let lift = |filter: Expr, exclude_nulls| {
+        let mut stmt: stmt::Statement = Query::new_select(Note::id(), filter).into();
+        LiftInSubquery::rewrite(ExprContext::new(&schema), exclude_nulls, &mut stmt)
+            .expect("lift to succeed");
+        let stmt::Statement::Query(query) = stmt else {
+            panic!("expected a query");
+        };
+        query.body.as_select_unwrap().filter.expr.clone().unwrap()
+    };
+
+    let mut subquery = Query::new_select(
+        User::id(),
+        Expr::is_not_null(Expr::ref_self_field(user_name)),
+    );
+    subquery.body.as_select_mut_unwrap().returning =
+        Returning::Project(Expr::ref_self_field(user_id));
+    let membership: Expr = ExprInSubquery {
+        expr: Box::new(Expr::ref_self_field(note_user_id)),
+        query: Box::new(subquery),
+        negated: false,
+        relation_key: true,
+    }
+    .into();
+    let guarded = Expr::and_from_vec(vec![
+        Expr::is_not_null(Expr::ref_self_field(note_user_id)),
+        membership.clone(),
+    ]);
+
+    for (exclude_nulls, is_some) in [(true, guarded), (false, membership)] {
+        // Normalization expands `.is_some()` to `NOT (.. IS NULL)`.
+        assert_eq!(
+            lift(Expr::not(Expr::is_null(name_of_user())), exclude_nulls),
+            is_some,
+            "is_some, exclude_nulls = {exclude_nulls}"
+        );
+        assert_eq!(
+            lift(Expr::is_null(name_of_user()), exclude_nulls),
+            Expr::not(is_some),
+            "is_none, exclude_nulls = {exclude_nulls}"
+        );
+    }
 }

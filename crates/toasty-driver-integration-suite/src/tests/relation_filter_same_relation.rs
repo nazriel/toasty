@@ -467,8 +467,8 @@ pub async fn unsupported_relation_predicate_is_an_error(t: &mut Test) -> Result<
 }
 
 /// `is_some` through an optional `belongs_to` selects only the rows whose
-/// related record has the value: a row without a related record matches
-/// neither `is_some` nor `is_none`.
+/// related record has the value, and `is_none` every other row, a row without
+/// a related record among them.
 #[driver_test(requires(sql))]
 pub async fn is_some_through_optional_belongs_to(t: &mut Test) -> Result<()> {
     #[derive(Debug, toasty::Model)]
@@ -526,15 +526,18 @@ pub async fn is_some_through_optional_belongs_to(t: &mut Test) -> Result<()> {
     let players: Vec<Player> = Player::filter(Player::fields().team().motto().is_none())
         .exec(&mut db)
         .await?;
-    assert_eq!(players.len(), 0);
+    assert_eq!(
+        players.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["free agent"]
+    );
 
     Ok(())
 }
 
 /// Every predicate on a field of an optional `belongs_to`, next to a row whose
 /// foreign key is NULL. An explicit negation is true for the row without a
-/// related record; a null check is a test of the related record, so that row
-/// matches neither `is_some`, `is_none` nor `is_none().not()`.
+/// related record, and so is `is_none`: a value reached through an absent
+/// record is absent. That row matches neither `is_some` nor `is_none().not()`.
 #[driver_test(requires(sql))]
 pub async fn predicates_on_optional_belongs_to_field(t: &mut Test) -> Result<()> {
     #[derive(Debug, toasty::Model)]
@@ -612,13 +615,18 @@ pub async fn predicates_on_optional_belongs_to_field(t: &mut Test) -> Result<()>
             &["empty motto", "no motto", "no team"],
         ),
         ("is_some", motto().is_some(), &["empty motto", "motto"]),
-        ("is_none", motto().is_none(), &["no motto"]),
+        ("is_none", motto().is_none(), &["no motto", "no team"]),
         (
             "is_none.not",
             motto().is_none().not(),
             &["empty motto", "motto"],
         ),
-        // The rows without a related record, added by the caller.
+        (
+            "is_some.not",
+            motto().is_some().not(),
+            &["no motto", "no team"],
+        ),
+        // A null check on the key adds no row to `is_none`.
         (
             "is_none or no key",
             motto().is_none().or(Player::fields().team_id().is_none()),
@@ -630,6 +638,380 @@ pub async fn predicates_on_optional_belongs_to_field(t: &mut Test) -> Result<()>
         names.sort_unstable();
         assert_eq!(names, expected, "{shape}");
     }
+
+    Ok(())
+}
+
+/// `is_some` and `is_none` split the rows through two optional relations, with
+/// the record absent at either one.
+#[driver_test(requires(sql))]
+pub async fn null_checks_through_two_optional_relations(t: &mut Test) -> Result<()> {
+    #[derive(Debug, toasty::Model)]
+    struct Club {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        motto: Option<String>,
+
+        #[has_many]
+        teams: toasty::Deferred<Vec<Team>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Team {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        #[index]
+        club_id: Option<uuid::Uuid>,
+
+        #[belongs_to(key = club_id, references = id)]
+        club: toasty::Deferred<Option<Club>>,
+
+        #[has_many]
+        players: toasty::Deferred<Vec<Player>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Player {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        name: String,
+
+        #[index]
+        team_id: Option<uuid::Uuid>,
+
+        #[belongs_to(key = team_id, references = id)]
+        team: toasty::Deferred<Option<Team>>,
+    }
+
+    let mut db = t.setup_db(models!(Club, Team, Player)).await;
+
+    let loud = toasty::create!(Club {
+        motto: "up".to_string()
+    })
+    .exec(&mut db)
+    .await?;
+    let quiet = toasty::create!(Club {}).exec(&mut db).await?;
+    for (name, club) in [
+        ("club with motto", Some(&loud)),
+        ("club without motto", Some(&quiet)),
+        ("team without club", None),
+    ] {
+        let mut team = Team::create();
+        if let Some(club) = club {
+            team = team.club(club);
+        }
+        let team = team.exec(&mut db).await?;
+        toasty::create!(Player {
+            name: name,
+            team: &team
+        })
+        .exec(&mut db)
+        .await?;
+    }
+    toasty::create!(Player { name: "no team" })
+        .exec(&mut db)
+        .await?;
+
+    let motto = || Player::fields().team().club().motto();
+    let with = &["club with motto"][..];
+    let without = &["club without motto", "no team", "team without club"][..];
+
+    for (shape, filter, expected) in [
+        ("is_some", motto().is_some(), with),
+        ("is_none", motto().is_none(), without),
+        ("is_some.not", motto().is_some().not(), without),
+        ("is_none.not", motto().is_none().not(), with),
+    ] {
+        let players: Vec<Player> = Player::filter(filter).exec(&mut db).await?;
+        let mut names: Vec<_> = players.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{shape}");
+    }
+
+    Ok(())
+}
+
+/// Through an optional `has_one`, as through an optional `belongs_to`, a row
+/// without a related record matches `is_none` and not `is_some`.
+#[driver_test(requires(sql))]
+pub async fn null_checks_through_optional_has_one(t: &mut Test) -> Result<()> {
+    #[derive(Debug, toasty::Model)]
+    struct User {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        name: String,
+
+        #[has_one]
+        profile: toasty::Deferred<Option<Profile>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Profile {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        bio: Option<String>,
+
+        #[unique]
+        user_id: Option<uuid::Uuid>,
+
+        #[belongs_to(key = user_id, references = id)]
+        user: toasty::Deferred<Option<User>>,
+    }
+
+    let mut db = t.setup_db(models!(User, Profile)).await;
+
+    for (name, profile) in [
+        ("bio", Some(Some("hi"))),
+        ("blank", Some(None)),
+        ("no profile", None),
+    ] {
+        let user = toasty::create!(User { name: name }).exec(&mut db).await?;
+        if let Some(bio) = profile {
+            toasty::create!(Profile {
+                bio: bio.map(String::from),
+                user: &user
+            })
+            .exec(&mut db)
+            .await?;
+        }
+    }
+    // A profile of no user leaves a NULL among the keys the filter reads.
+    toasty::create!(Profile {
+        bio: "nobody's".to_string()
+    })
+    .exec(&mut db)
+    .await?;
+
+    let bio = || User::fields().profile().bio();
+
+    for (shape, filter, expected) in [
+        ("is_some", bio().is_some(), &["bio"][..]),
+        ("is_none", bio().is_none(), &["blank", "no profile"]),
+        (
+            "is_some.not",
+            bio().is_some().not(),
+            &["blank", "no profile"],
+        ),
+        ("is_none.not", bio().is_none().not(), &["bio"]),
+    ] {
+        let users: Vec<User> = User::filter(filter).exec(&mut db).await?;
+        let mut names: Vec<_> = users.iter().map(|u| u.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{shape}");
+    }
+
+    Ok(())
+}
+
+/// Through a `belongs_to` inside an embedded type, a row without a related
+/// record matches `is_none` and an explicit negation, and not `is_some`.
+#[driver_test(requires(sql))]
+pub async fn null_checks_through_belongs_to_in_embedded_struct(t: &mut Test) -> Result<()> {
+    #[derive(Debug, toasty::Model)]
+    struct Author {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        nick: Option<String>,
+    }
+
+    #[derive(Debug, toasty::Embed)]
+    struct Attribution {
+        author_id: Option<uuid::Uuid>,
+
+        #[belongs_to(key = author_id)]
+        author: toasty::Deferred<Option<Author>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Post {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        title: String,
+
+        attribution: Attribution,
+    }
+
+    let mut db = t.setup_db(models!(Author, Post)).await;
+
+    let named = toasty::create!(Author {
+        nick: "n".to_string()
+    })
+    .exec(&mut db)
+    .await?;
+    let plain = toasty::create!(Author {}).exec(&mut db).await?;
+    for (title, author_id) in [
+        ("named", Some(named.id)),
+        ("plain", Some(plain.id)),
+        ("free", None),
+    ] {
+        toasty::create!(Post {
+            title: title,
+            attribution: Attribution {
+                author_id,
+                author: toasty::Deferred::default(),
+            },
+        })
+        .exec(&mut db)
+        .await?;
+    }
+
+    let nick = || Post::fields().attribution().author().nick();
+
+    for (shape, filter, expected) in [
+        ("is_some", nick().is_some(), &["named"][..]),
+        ("is_none", nick().is_none(), &["free", "plain"]),
+        ("is_some.not", nick().is_some().not(), &["free", "plain"]),
+        ("is_none.not", nick().is_none().not(), &["named"]),
+        ("eq.not", nick().eq("n").not(), &["free", "plain"]),
+    ] {
+        let posts: Vec<Post> = Post::filter(filter).exec(&mut db).await?;
+        let mut titles: Vec<_> = posts.iter().map(|p| p.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, expected, "{shape}");
+    }
+
+    Ok(())
+}
+
+/// `is_none` and `is_some` through an optional relation select the same rows in
+/// a projection, in the filter of an update and inside `any` as they do in the
+/// filter of a query.
+#[driver_test(requires(sql))]
+pub async fn null_checks_through_optional_belongs_to_elsewhere(t: &mut Test) -> Result<()> {
+    #[derive(Debug, toasty::Model)]
+    struct Sponsor {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        motto: Option<String>,
+
+        #[has_many]
+        players: toasty::Deferred<Vec<Player>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Team {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        name: String,
+
+        #[has_many]
+        players: toasty::Deferred<Vec<Player>>,
+    }
+
+    #[derive(Debug, toasty::Model)]
+    struct Player {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        name: String,
+
+        #[index]
+        team_id: uuid::Uuid,
+
+        #[belongs_to(key = team_id, references = id)]
+        team: toasty::Deferred<Team>,
+
+        #[index]
+        sponsor_id: Option<uuid::Uuid>,
+
+        #[belongs_to(key = sponsor_id, references = id)]
+        sponsor: toasty::Deferred<Option<Sponsor>>,
+    }
+
+    let mut db = t.setup_db(models!(Sponsor, Team, Player)).await;
+
+    let loud = toasty::create!(Sponsor {
+        motto: "up".to_string()
+    })
+    .exec(&mut db)
+    .await?;
+    let quiet = toasty::create!(Sponsor {}).exec(&mut db).await?;
+    for (team, players) in [
+        ("backed", &[("motto", Some(&loud))][..]),
+        ("quiet", &[("no motto", Some(&quiet))]),
+        ("alone", &[("no sponsor", None)]),
+    ] {
+        let team = toasty::create!(Team { name: team }).exec(&mut db).await?;
+        for (name, sponsor) in players {
+            let mut player = Player::create().name(*name).team(&team);
+            if let Some(sponsor) = sponsor {
+                player = player.sponsor(*sponsor);
+            }
+            player.exec(&mut db).await?;
+        }
+    }
+
+    let motto = || Player::fields().sponsor().motto();
+
+    let rows: Vec<(String, bool, bool)> = Player::all()
+        .select((
+            Player::fields().name(),
+            motto().is_none(),
+            motto().is_some(),
+        ))
+        .order_by(Player::fields().name().asc())
+        .exec(&mut db)
+        .await?;
+    assert_eq!(
+        rows,
+        [
+            ("motto".to_string(), false, true),
+            ("no motto".to_string(), true, false),
+            ("no sponsor".to_string(), true, false),
+        ]
+    );
+
+    for (shape, filter, expected) in [
+        ("any is_none", motto().is_none(), &["alone", "quiet"][..]),
+        ("any is_some", motto().is_some(), &["backed"]),
+    ] {
+        let teams: Vec<Team> = Team::filter(Team::fields().players().any(filter))
+            .exec(&mut db)
+            .await?;
+        let mut names: Vec<_> = teams.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{shape}");
+    }
+
+    let count = Player::filter(motto().is_some())
+        .update()
+        .name("backed")
+        .affected_count()
+        .exec(&mut db)
+        .await?;
+    assert_eq!(count, 1);
+
+    let count = Player::filter(motto().is_none())
+        .update()
+        .name("unbacked")
+        .affected_count()
+        .exec(&mut db)
+        .await?;
+    assert_eq!(count, 2);
+
+    let players: Vec<Player> = Player::all().exec(&mut db).await?;
+    let mut names: Vec<_> = players.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["backed", "unbacked", "unbacked"]);
 
     Ok(())
 }
