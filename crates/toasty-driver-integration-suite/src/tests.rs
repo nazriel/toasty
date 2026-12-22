@@ -120,6 +120,7 @@ pub mod relation_via_mutation_runtime_error;
 pub mod scan_no_index;
 pub mod select_projection;
 pub mod select_projection_belongs_to;
+pub mod select_projection_belongs_to_join;
 pub mod select_projection_embed;
 pub mod select_projection_has_many;
 pub mod select_projection_has_one;

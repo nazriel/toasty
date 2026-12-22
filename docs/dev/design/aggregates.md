@@ -6,7 +6,9 @@ Queries gain aggregate expressions (`count_all()`, `count(f)`, `sum(f)`,
 `avg(f)`, `min(f)`, `max(f)`), `.group_by(...)`, and `.having(...)`. An
 aggregate is a typed `Expr<T>` that `.select(...)` projects like a field
 path, so a report is one list query that returns one row per group,
-computed in the database.
+computed in the database. A field path through `belongs_to` relations
+(`Ticket::fields().assignee().name()`) is read with a join in the same
+statement, so a query can also group by a related record's field.
 
 ## Motivation
 
@@ -16,6 +18,10 @@ range per category. Today `.count()` is the only aggregate, and an
 application that needs any of the others either loads every record and
 aggregates in Rust or writes raw SQL and decodes rows by hand. Both lose
 the typed query builder for the queries that summarize the most data.
+
+Grouping usually happens on a related record's field ("tickets per
+assignee's name"). Projecting such a field with a second query per relation,
+its rows merged in memory, leaves nothing for the database to group by.
 
 ## User-facing API
 
@@ -76,11 +82,30 @@ let top: Vec<(String, Option<i64>)> = Order::all()
     .await?;
 ```
 
+### A related record's field
+
+A path through `belongs_to` relations can be projected, grouped by,
+aggregated, and ordered by. A projected embedded field of the related
+record (an enum, a struct, or a field inside a struct) is read by the same
+join; one that holds deferred fields or relations is read by the related
+record's own statement. For an optional relation the path keeps the
+field's type, so `.nullable()` reads it as an `Option`:
+
+```rust
+let per_assignee: Vec<(Option<String>, u64)> = Ticket::all()
+    .group_by(Ticket::fields().assignee().name().nullable())
+    .select((Ticket::fields().assignee().name().nullable(), count_all()))
+    .exec(&mut db)
+    .await?;
+```
+
 ## Behavior
 
 **Happy path.** The query is one SQL statement:
-`SELECT keys, aggregates FROM t WHERE filter GROUP BY keys HAVING predicate
-ORDER BY ... LIMIT ...`.
+`SELECT keys, aggregates FROM t [JOIN ...] WHERE filter GROUP BY keys HAVING
+predicate ORDER BY ... LIMIT ...`. A `belongs_to` path adds an `INNER JOIN`
+when every relation on it is required and a `LEFT JOIN` once one is
+optional; a path used twice joins once.
 
 **Validation, before the query runs** (all `invalid_statement`):
 
@@ -93,15 +118,16 @@ ORDER BY ... LIMIT ...`.
 - A grouped query without `.select(...)`; it cannot return model records.
 - `.count()` on a query grouped with `.group_by(...)`: it returns one number.
   `.select(count_all())` counts each group.
-- A grouping key that is not a primitive field or a unit-only enum of the
-  model, directly or inside embedded structs
-  (`Ticket::fields().site().city()`). A unit-only enum groups by its
-  discriminant column. An enum with data variants or a whole embedded struct
-  is not a grouping key: its value spans several columns.
-- An aggregate argument that is not a primitive field of the model.
+- A grouping key that is not a primitive field or a unit-only enum, of the
+  model or of a record reached through `belongs_to` relations, directly or
+  inside embedded structs (`Ticket::fields().site().city()`). A unit-only
+  enum groups by its discriminant column. An enum with data variants or a
+  whole embedded struct is not a grouping key: its value spans several
+  columns.
+- An aggregate argument that is not a primitive field of the model or of a
+  record reached through `belongs_to` relations.
 
-**Unsupported.** `unsupported_feature` on DynamoDB (see below), for a
-related record's field as a grouping key or an aggregate argument, and for
+**Unsupported.** `unsupported_feature` on DynamoDB (see below) and for
 cursor pagination (`.paginate(...)`) of a grouped or aggregating query;
 `.limit(...)`/`.offset(...)` work. A sum that overflows the field's type is
 the database's error.
@@ -120,6 +146,13 @@ or drops that one row; the database evaluates it.
   `.nulls_first()`/`.nulls_last()` as usual.
 - `.count()` remains the shortcut for `select(count_all())` on an ungrouped
   query.
+- A field read through an optional relation without `.nullable()` fails to
+  decode on the rows without a related record; this is the existing
+  behavior of projecting a nullable association (see
+  [column projection](./column-projection.md)).
+- A related record's nullable field groups the rows without a related record
+  together with those whose record holds `NULL`. The foreign key as a second
+  grouping key tells them apart.
 
 ## Driver integration
 
@@ -158,6 +191,11 @@ upstream projection design spells `count(F)`.
 type would make every grouped query's type spell its keys. Verification
 reports the same mistake before any SQL runs.
 
+**`LEFT JOIN` for every `belongs_to` path.** Keeps the row count when a
+required relation's record is missing, but then a required path's value
+could be `NULL` with a non-`Option` type. `INNER JOIN` matches the declared
+cardinality.
+
 **Separate `group_by` and `having` fields on `Select`.** `GroupBy` already
 states whether a select aggregates, and with it how many rows no input
 yields. A `HAVING` outside it would be a second place to say so, and a second
@@ -165,8 +203,10 @@ path for every visitor.
 
 ## Open questions
 
-- **A related record's field as a key or an argument.** `Ticket::fields()
-  .assignee().name()` needs a join in the same statement. *Deferrable.*
+- **`.nullable()` vs typed nullable paths.** The column-projection design
+  plans for a path through a nullable association to be typed `Option<T>`
+  by the generated accessors. `.nullable()` is the explicit spelling until
+  then. *Deferrable.*
 - **`count_distinct(field)`, `string_agg`/`group_concat`, statistical
   aggregates.** Same shape, more functions. *Deferrable.*
 - **Aggregates over expressions (`sum(price * quantity)`).** Needs

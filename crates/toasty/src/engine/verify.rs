@@ -400,8 +400,9 @@ impl Verify<'_, '_> {
     }
 
     /// `NULLS FIRST` / `NULLS LAST` and an ordering by a related record's
-    /// value are SQL. A related value also has no column to read a cursor
-    /// from, so it orders an offset page but not a cursor page.
+    /// value are SQL. A related value, and a field read through `belongs_to`,
+    /// also have no column of the query's own table to read a cursor from, so
+    /// they order an offset page but not a cursor page.
     fn verify_order_by(&mut self, i: &stmt::Query) {
         let Some(order_by) = i.order_by.as_ref() else {
             return;
@@ -429,20 +430,63 @@ impl Verify<'_, '_> {
             return;
         }
 
-        if has_subquery && matches!(i.limit, Some(stmt::Limit::Cursor(_))) {
+        if !matches!(i.limit, Some(stmt::Limit::Cursor(_))) {
+            return;
+        }
+
+        if has_subquery {
             self.record(Error::unsupported_feature(
                 "cursor-based pagination cannot order by a value of a related record; \
                  use limit and offset instead",
             ));
         }
+
+        if let stmt::ExprSet::Select(select) = &i.body
+            && let Some(source) = select.source.as_model()
+            && order_by
+                .exprs
+                .iter()
+                .any(|expr| self.reads_through_belongs_to(source.id, &expr.expr))
+        {
+            self.record(Error::unsupported_feature(
+                "cursor-based pagination cannot follow an ordering by a related record's field; \
+                 use limit and offset instead",
+            ));
+        }
+    }
+
+    /// Whether `expr` is a path from `model` that steps through a
+    /// `belongs_to` relation into the related record.
+    fn reads_through_belongs_to(&self, model: ModelId, expr: &stmt::Expr) -> bool {
+        let Some((index, steps)) = field_path_steps(expr) else {
+            return false;
+        };
+        let root = self.schema.app.model(model).as_root();
+        let mut field = root.and_then(|root| root.fields.get(index));
+
+        for &step in steps {
+            field = match field.map(|field| &field.ty) {
+                Some(app::FieldTy::BelongsTo(_)) => return true,
+                Some(app::FieldTy::Embedded(embedded)) => {
+                    match self.schema.app.model(embedded.target) {
+                        app::Model::EmbeddedStruct(embed) => embed.fields.get(step),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+        }
+
+        false
     }
 
     /// Aggregates (`count`, `sum`, `avg`, `min`, `max`), `group_by` and
     /// `having` are SQL. A grouped or aggregating query yields one row per
     /// group, so everything it reads outside an aggregate must be one of its
     /// grouping keys. An aggregate's argument is a primitive field of the
-    /// queried model; a grouping key may also be a unit-only enum, and may lie
-    /// inside embedded structs.
+    /// queried model or of a record reached through `belongs_to` relations; a
+    /// grouping key may also be a unit-only enum, and may lie inside embedded
+    /// structs.
     fn verify_aggregates(&mut self, i: &stmt::Query) {
         let stmt::ExprSet::Select(select) = &i.body else {
             return;
@@ -525,13 +569,6 @@ impl Verify<'_, '_> {
             if self.group_key_field(source.id, key).is_some() {
                 continue;
             }
-            if self.reads_related_field(source.id, key) {
-                self.record(Error::unsupported_feature(
-                    "group_by cannot group by a field of a related record; \
-                     group by a field of the queried model, such as the foreign key",
-                ));
-                return;
-            }
             let embedded = self
                 .resolve_field_path(source.id, key)
                 .is_some_and(|(field, _)| matches!(field.ty, app::FieldTy::Embedded(_)));
@@ -540,7 +577,8 @@ impl Verify<'_, '_> {
                  struct; group by a unit-only enum, or by the primitive fields inside the embed"
             } else {
                 "group_by takes field paths: a primitive field or a unit-only enum of the \
-                 queried model, directly or inside embedded structs"
+                 queried model, or of a record reached through belongs_to relations, \
+                 directly or inside embedded structs"
             }));
             return;
         }
@@ -562,7 +600,7 @@ impl Verify<'_, '_> {
     }
 
     /// The field `expr` reads when it is a path to a primitive field of
-    /// `model`.
+    /// `model`, directly or through `belongs_to` relations.
     fn column_path_field(&self, model: ModelId, expr: &stmt::Expr) -> Option<&app::Field> {
         let (field, in_embed) = self.resolve_field_path(model, expr)?;
         if in_embed {
@@ -595,8 +633,8 @@ impl Verify<'_, '_> {
         }
     }
 
-    /// The field at the end of `expr` when it is a field path from `model`: a
-    /// field of the model, then fields of embedded structs. Also returns
+    /// The field at the end of `expr` when it is a field path from `model`:
+    /// `belongs_to` relations, then fields of embedded structs. Also returns
     /// whether the path steps into an embedded struct.
     fn resolve_field_path(&self, model: ModelId, expr: &stmt::Expr) -> Option<(&app::Field, bool)> {
         let (index, steps) = field_path_steps(expr)?;
@@ -604,33 +642,27 @@ impl Verify<'_, '_> {
         let mut field = self.schema.app.model(model).as_root()?.fields.get(index)?;
         let mut in_embed = false;
         for &step in steps {
-            let app::FieldTy::Embedded(embedded) = &field.ty else {
-                return None;
+            field = match &field.ty {
+                app::FieldTy::BelongsTo(belongs_to) if !in_embed => self
+                    .schema
+                    .app
+                    .model(belongs_to.target)
+                    .as_root()?
+                    .fields
+                    .get(step)?,
+                app::FieldTy::Embedded(embedded) => {
+                    let app::Model::EmbeddedStruct(embed) = self.schema.app.model(embedded.target)
+                    else {
+                        return None;
+                    };
+                    in_embed = true;
+                    embed.fields.get(step)?
+                }
+                _ => return None,
             };
-            let app::Model::EmbeddedStruct(embed) = self.schema.app.model(embedded.target) else {
-                return None;
-            };
-            in_embed = true;
-            field = embed.fields.get(step)?;
         }
 
         Some((field, in_embed))
-    }
-
-    /// Whether `expr` is a path from `model` through a `belongs_to` relation
-    /// to a field of the related record. Grouping reads the columns of the
-    /// query's own table, and such a field has none there.
-    fn reads_related_field(&self, model: ModelId, expr: &stmt::Expr) -> bool {
-        let Some((index, [_, ..])) = field_path_steps(expr) else {
-            return false;
-        };
-
-        self.schema
-            .app
-            .model(model)
-            .as_root()
-            .and_then(|root| root.fields.get(index))
-            .is_some_and(|field| matches!(field.ty, app::FieldTy::BelongsTo(_)))
     }
 
     fn verify_offset_key_matches_order_by(&mut self, i: &stmt::Query) {
@@ -798,13 +830,10 @@ impl stmt::Visit for CheckGrouped<'_, '_, '_> {
                     self.verify.record(Error::invalid_statement(
                         "an aggregate cannot contain another aggregate",
                     ));
-                } else if self.verify.reads_related_field(self.model, arg) {
-                    self.verify.record(Error::unsupported_feature(
-                        "an aggregate cannot read a field of a related record",
-                    ));
                 } else if self.verify.column_path_field(self.model, arg).is_none() {
                     self.verify.record(Error::invalid_statement(
-                        "an aggregate takes a field path: a primitive field of the queried model",
+                        "an aggregate takes a field path: a primitive field of the queried \
+                         model, or of a record reached through belongs_to relations",
                     ));
                 }
             }

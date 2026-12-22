@@ -1,4 +1,5 @@
 mod association;
+mod belongs_to_join;
 mod expr_or;
 mod in_subquery;
 mod include;
@@ -1330,6 +1331,8 @@ impl visit_mut::VisitMut for LowerStatement<'_, '_> {
     }
 
     fn visit_stmt_query_mut(&mut self, stmt: &mut stmt::Query) {
+        let joins = self.join_belongs_to_paths(stmt);
+
         let mut lower = self.scope_expr(&stmt.body);
 
         if let Some(with) = &mut stmt.with {
@@ -1345,6 +1348,10 @@ impl visit_mut::VisitMut for LowerStatement<'_, '_> {
         }
 
         self.visit_expr_set_mut(&mut stmt.body);
+
+        if let Some(joins) = joins {
+            joins.apply(stmt);
+        }
 
         self.rewrite_offset_after_as_filter(stmt);
     }

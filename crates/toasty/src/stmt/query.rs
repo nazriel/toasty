@@ -470,9 +470,10 @@ impl<T> Query<List<T>> {
     /// Group the matching records by one or more keys (`GROUP BY`).
     ///
     /// `keys` is a field path, or a tuple of field paths to group by several
-    /// keys. Each key is a primitive field or a unit-only enum of the queried
-    /// model, directly or inside embedded structs. Each group yields one row,
-    /// so a grouped query must project with
+    /// keys. Each key is a primitive field or a unit-only enum, directly or
+    /// inside embedded structs. A path through a `belongs_to` relation groups
+    /// by a value of the related record, read with a join in the same
+    /// statement. Each group yields one row, so a grouped query must project with
     /// [`select`](Query::select): a grouping key, or an aggregate from
     /// [`toasty::stmt`](crate::stmt) such as [`count_all`](crate::stmt::count_all)
     /// or [`sum`](crate::stmt::sum). Selecting a field that is neither a

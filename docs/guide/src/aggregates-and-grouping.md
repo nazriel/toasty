@@ -194,13 +194,58 @@ let top: Vec<(String, Option<i64>)> = Order::all()
 Grouped and aggregating queries page with `.limit()` and `.offset()`;
 cursor pagination (`.paginate()`) is not supported for them.
 
+## Grouping by a related record's field
+
+A field path through a `belongs_to` relation reads a field of the related
+record (see [Reading a related record's field](./querying-records.md#reading-a-related-records-field)).
+It can be a grouping key and an aggregate's argument, so "tickets per
+assignee" is one query:
+
+```rust
+# use toasty::Model;
+# #[derive(Debug, toasty::Model)]
+# struct User {
+#     #[key]
+#     #[auto]
+#     id: u64,
+#     name: String,
+# }
+# #[derive(Debug, toasty::Model)]
+# struct Ticket {
+#     #[key]
+#     #[auto]
+#     id: u64,
+#     title: String,
+#     #[index]
+#     assignee_id: Option<u64>,
+#     #[belongs_to(key = assignee_id, references = id)]
+#     assignee: toasty::Deferred<Option<User>>,
+# }
+# async fn __example(mut db: toasty::Db) -> toasty::Result<()> {
+use toasty::stmt::count_all;
+
+// `None` collects the unassigned tickets.
+let per_assignee: Vec<(Option<String>, u64)> = Ticket::all()
+    .group_by(Ticket::fields().assignee().name().nullable())
+    .select((Ticket::fields().assignee().name().nullable(), count_all()))
+    .order_by(count_all().desc())
+    .exec(&mut db)
+    .await?;
+# Ok(())
+# }
+```
+
+The database joins the related table in the same statement. A path through a
+`has_many` or `has_one` relation is not supported there.
+
 ## What can be a grouping key
 
-A grouping key is a primitive field of the queried model, or a unit-only
-[embedded enum](./embedded-types.md), which groups by its variant. A key may
-also lie inside embedded structs, as in `Ticket::fields().place().city()`. An
+A grouping key is a primitive field, or a unit-only
+[embedded enum](./embedded-types.md), which groups by its variant. It belongs
+to the queried model or to a record reached through `belongs_to` relations,
+and may lie inside embedded structs, as in `Ticket::fields().place().city()`. An
 enum whose variants carry data and a whole embedded struct span several
 columns, so they are not grouping keys; group by the fields inside them.
 
-An aggregate takes a primitive field of the queried model. Fields of related
-records are not supported as grouping keys or aggregate arguments.
+An aggregate takes a primitive field of the queried model or of a record
+reached through `belongs_to` relations.

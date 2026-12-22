@@ -950,23 +950,40 @@ pub async fn latest_timestamp_of_each_key(test: &mut Test) -> Result<()> {
 }
 
 #[driver_test(requires(sql))]
-pub async fn a_related_records_field_is_rejected(test: &mut Test) -> Result<()> {
+pub async fn a_related_records_field_is_a_key_or_an_argument(test: &mut Test) -> Result<()> {
     let mut db = setup_logins(test).await?;
 
-    let err = Login::all()
-        .group_by(Login::fields().account().age())
-        .select(count_all())
+    // The login without an account forms its own group.
+    let rows: Vec<(Option<i64>, u64)> = Login::all()
+        .group_by(Login::fields().account().age().nullable())
+        .select((Login::fields().account().age().nullable(), count_all()))
+        .order_by(Login::fields().account().age().asc().nulls_last())
         .exec(&mut db)
-        .await
-        .unwrap_err();
-    assert!(err.is_unsupported_feature(), "unexpected error: {err}");
+        .await?;
+    assert_eq!(rows, [(Some(31), 2), (Some(32), 1), (None, 1)]);
+    assert_one_statement(test);
 
-    let err = Login::all()
-        .select(sum(Login::fields().account().age()))
+    // The missing record adds nothing to an aggregate.
+    let rows: Vec<(u64, u64, Option<i64>, Option<i64>)> = Login::all()
+        .select((
+            count_all(),
+            count(Login::fields().account().age()),
+            sum(Login::fields().account().age()),
+            max(Login::fields().account().age()),
+        ))
         .exec(&mut db)
-        .await
-        .unwrap_err();
-    assert!(err.is_unsupported_feature(), "unexpected error: {err}");
+        .await?;
+    assert_eq!(rows, [(4, 3, Some(94), Some(32))]);
+    assert_one_statement(test);
+
+    let rows: Vec<Option<i64>> = Login::all()
+        .group_by(Login::fields().account_id())
+        .having(sum(Login::fields().account().age()).gt(40_i64))
+        .select(Login::fields().account_id())
+        .exec(&mut db)
+        .await?;
+    assert_eq!(rows, [Some(1)]);
+    assert_one_statement(test);
 
     // Neither a key nor inside an aggregate.
     let err = Login::all()
