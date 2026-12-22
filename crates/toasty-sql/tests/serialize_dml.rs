@@ -498,9 +498,9 @@ fn delete_bounded_key_subquery() {
         .into()
     };
 
-    expect![[r#"DELETE FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 AND tbl_0_0."id" IN (SELECT tbl_0_0."id" AS column1 FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 ORDER BY tbl_0_0."id" DESC LIMIT 2);"#]]
+    expect![[r#"DELETE FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 AND tbl_0_0."id" IN (SELECT tbl_1_0."id" AS column1 FROM "users" AS tbl_1_0 WHERE tbl_1_0."id" > 1 ORDER BY tbl_1_0."id" DESC LIMIT 2);"#]]
         .assert_eq(&render(Flavor::Postgresql, &schema, delete()));
-    expect![[r#"DELETE FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 AND tbl_0_0."id" IN (SELECT tbl_0_0."id" AS column1 FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 ORDER BY tbl_0_0."id" DESC LIMIT 2);"#]]
+    expect![[r#"DELETE FROM "users" AS tbl_0_0 WHERE tbl_0_0."id" > 1 AND tbl_0_0."id" IN (SELECT tbl_1_0."id" AS column1 FROM "users" AS tbl_1_0 WHERE tbl_1_0."id" > 1 ORDER BY tbl_1_0."id" DESC LIMIT 2);"#]]
         .assert_eq(&render(Flavor::Sqlite, &schema, delete()));
 }
 
