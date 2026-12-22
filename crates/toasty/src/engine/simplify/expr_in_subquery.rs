@@ -17,6 +17,26 @@ impl Simplify<'_> {
             return Some(stmt::Expr::from(expr.negated));
         }
 
+        // `x [not] in (select t.c from (values (null), ...) as t)` → `null`:
+        // no element of a set of NULLs compares equal to anything, as
+        // `x = t.c` over the same derived table simplifies to `null`.
+        if let stmt::ExprSet::Select(select) = &expr.query.body
+            && select.filter.expr.is_none()
+            && let stmt::Returning::Project(projection) = &select.returning
+        {
+            let column = match projection {
+                stmt::Expr::Record(record) if record.len() == 1 => &record[0],
+                projection => projection,
+            };
+
+            if self
+                .scope(&select.source)
+                .is_always_null_derived_column(column)
+            {
+                return Some(stmt::Expr::null());
+            }
+        }
+
         None
     }
 }
