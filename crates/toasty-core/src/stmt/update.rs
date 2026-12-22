@@ -78,6 +78,11 @@ pub enum UpdateTarget {
 }
 
 impl Update {
+    /// Returns `true` if this update returns the number of updated records.
+    pub fn is_counted(&self) -> bool {
+        matches!(self.returning, Some(Returning::Count))
+    }
+
     /// Returns a [`Query`] that selects the records this update would modify.
     pub fn selection(&self) -> Query {
         stmt::Query::new_select(self.target.model_id_unwrap(), self.filter.clone())

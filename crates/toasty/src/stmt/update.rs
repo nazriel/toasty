@@ -1,4 +1,4 @@
-use super::Query;
+use super::{List, Query};
 use crate::{
     Executor, Result,
     schema::{Load, Model},
@@ -164,6 +164,95 @@ impl<T: Load> Update<T> {
     /// ```
     pub async fn exec(self, executor: &mut dyn Executor) -> Result<T::Output> {
         executor.exec(self.into()).await
+    }
+}
+
+impl<T> Update<T> {
+    /// Return the number of records this update changes instead of its
+    /// usual result.
+    ///
+    /// The count is what the update changed, not what matched before it ran:
+    /// inside a transaction it reflects the transaction's view, and a filter
+    /// that matches nothing returns `0`. A record the update matched counts
+    /// even when its assigned values equal the stored ones. The count is the
+    /// driver's affected-row count of the `UPDATE`, so no rows are read back.
+    ///
+    /// Filtering on a field's expected value makes the update a
+    /// compare-and-set: a count of `0` means another writer changed the
+    /// record first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// # #[derive(Debug, toasty::Model)]
+    /// # struct User {
+    /// #     #[key]
+    /// #     id: i64,
+    /// #     name: String,
+    /// # }
+    /// # let driver = toasty_driver_sqlite::Sqlite::in_memory();
+    /// # let mut db = toasty::Db::builder().models(toasty::models!(User)).build(driver).await.unwrap();
+    /// # db.push_schema().await.unwrap();
+    /// # User::create().id(1).name("Alice").exec(&mut db).await.unwrap();
+    /// use toasty::stmt::{List, Query, Update};
+    ///
+    /// let mut update = Update::<List<User>>::new(Query::<List<User>>::all());
+    /// update.set(1, toasty_core::stmt::Value::from("Bob"));
+    /// let changed: u64 = update.affected_count().exec(&mut db).await.unwrap();
+    /// assert_eq!(changed, 1);
+    /// # });
+    /// ```
+    pub fn affected_count(mut self) -> Update<u64> {
+        self.untyped.returning = Some(stmt::Returning::Count);
+
+        Update {
+            untyped: self.untyped,
+            _p: PhantomData,
+        }
+    }
+}
+
+impl<M: Model> Update<List<M>> {
+    /// Return the records this update changes, with their values after the
+    /// update.
+    ///
+    /// A filter that matches nothing returns an empty `Vec`, so an update
+    /// filtered on a field's expected value doubles as a compare-and-set: an
+    /// empty result means another writer changed the record first.
+    ///
+    /// SQLite and PostgreSQL return the rows with `UPDATE ... RETURNING`.
+    /// MySQL and MariaDB have no `RETURNING` on `UPDATE`; there the records
+    /// are read back with a `SELECT` over the update's filter after the update
+    /// runs. That read is not atomic with the update, and it misses a record
+    /// the update moved out of its own filter, so a compare-and-set needs
+    /// [`affected_count`](Update::affected_count) on those drivers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// # #[derive(Debug, toasty::Model)]
+    /// # struct User {
+    /// #     #[key]
+    /// #     id: i64,
+    /// #     name: String,
+    /// # }
+    /// # let driver = toasty_driver_sqlite::Sqlite::in_memory();
+    /// # let mut db = toasty::Db::builder().models(toasty::models!(User)).build(driver).await.unwrap();
+    /// # db.push_schema().await.unwrap();
+    /// # User::create().id(1).name("Alice").exec(&mut db).await.unwrap();
+    /// use toasty::stmt::{List, Query, Update};
+    ///
+    /// let mut update = Update::<List<User>>::new(Query::<List<User>>::all());
+    /// update.set(1, toasty_core::stmt::Value::from("Bob"));
+    /// let users: Vec<User> = update.returning().exec(&mut db).await.unwrap();
+    /// assert_eq!(users[0].name, "Bob");
+    /// # });
+    /// ```
+    pub fn returning(mut self) -> Self {
+        self.untyped.returning = Some(stmt::Returning::Model { include: vec![] });
+        self
     }
 }
 

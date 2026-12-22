@@ -445,6 +445,7 @@ impl Statement {
         match self {
             Statement::Query(q) => q.single,
             Statement::Insert(i) => i.source.single,
+            Statement::Update(i) if i.is_counted() => true,
             Statement::Update(i) => match &i.target {
                 UpdateTarget::Query(q) => q.single,
                 UpdateTarget::Model(_) => true,

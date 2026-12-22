@@ -5,10 +5,10 @@ use crate::engine::mir;
 /// Produces the number of rows `input` affected, as a single `U64` value.
 ///
 /// The input is a write whose driver response reports an affected-row count.
-/// Used for a counted delete (`Returning::Count`): the database is not asked
-/// for any columns, and the result is the exact count the driver reported. A
-/// counted delete the planner folds to a constant (`LIMIT 0`) is planned as
-/// `U64(0)` directly and has no `CountRows`.
+/// Used for a counted delete or update (`Returning::Count`): the database is
+/// not asked for any columns, and the result is the exact count the driver
+/// reported. A counted delete the planner folds to a constant (`LIMIT 0`) is
+/// planned as `U64(0)` directly and has no `CountRows`.
 #[derive(Debug)]
 pub(crate) struct CountRows {
     /// The node whose affected-row count is reported.

@@ -182,14 +182,18 @@ impl Expand<'_> {
 
                 #builder_methods
 
-                fn build_stmt(&mut self) -> #toasty::core::stmt::Statement {
+                fn build_update(&mut self) -> #toasty::stmt::Update<<#target_ty as #toasty::UpdateTarget>::Returning> {
                     use #toasty::UpdateTarget as _;
                     let assignments = ::std::mem::take(&mut self.assignments);
                     let mut stmt = self.target.to_update_stmt(assignments);
                     if let Some(cond) = self.condition.take() {
                         stmt.as_untyped_mut().condition = #toasty::core::stmt::Condition::new(cond);
                     }
-                    stmt.into_untyped()
+                    stmt
+                }
+
+                fn build_stmt(&mut self) -> #toasty::core::stmt::Statement {
+                    self.build_update().into_untyped()
                 }
 
                 #vis async fn exec(mut self, executor: &mut dyn #toasty::Executor) -> #toasty::Result<()> {
@@ -197,6 +201,24 @@ impl Expand<'_> {
                     let value = response.values.collect_as_value().await?;
                     self.target.apply_result(value)?;
                     Ok(())
+                }
+            }
+
+            // ----- Query-based updates: what the update changed -----
+            impl #update_struct_ident<#query_struct_ident> {
+                /// Return the number of records the update changes instead of
+                /// `()`. A filter that matches nothing returns `0`. See
+                /// `toasty::stmt::Update::affected_count`.
+                #vis fn affected_count(mut self) -> #toasty::stmt::Update<u64> {
+                    self.build_update().affected_count()
+                }
+
+                /// Return the records the update changes, with their values
+                /// after the update, instead of `()`. A filter that matches
+                /// nothing returns an empty `Vec`. See
+                /// `toasty::stmt::Update::returning`.
+                #vis fn returning(mut self) -> #toasty::stmt::Update<#toasty::List<#model_ident>> {
+                    self.build_update().returning()
                 }
             }
 

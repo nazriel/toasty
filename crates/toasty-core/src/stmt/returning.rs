@@ -27,7 +27,7 @@ pub enum Returning {
     Changed,
 
     /// Return the number of records the operation affected directly, as a
-    /// `u64`. Used by counted deletes.
+    /// `u64`. Used by counted deletes and updates.
     Count,
 
     /// Return every column produced by the source.
