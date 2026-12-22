@@ -17,11 +17,11 @@
 //! A panic while an operation runs (an engine assertion, a driver bug) does
 //! not unwind into the caller: it is caught where the operation is polled, the
 //! connection is marked bad, and the caller gets
-//! [`connection_lost`](toasty_core::Error::connection_lost).
+//! [`connection_lost`](toasty_core::Error::connection_lost). The error does
+//! not carry the panic's message: it can quote the values a statement bound,
+//! and callers log their errors. The panic hook has already printed it.
 
 use std::{
-    any::Any,
-    borrow::Cow,
     collections::VecDeque,
     future::Future,
     panic::{self, AssertUnwindSafe},
@@ -507,7 +507,7 @@ where
                 this.operation = None;
                 Poll::Ready(output)
             }
-            Err(payload) => {
+            Err(_) => {
                 // The operation panicked mid-poll, wherever it stood: the
                 // connection can no longer be trusted and the operation
                 // cannot be resumed. Mark the connection bad before dropping
@@ -516,47 +516,11 @@ where
                 this.slot.invalidate();
                 this.operation = None;
                 Poll::Ready(Err(toasty_core::Error::connection_lost(
-                    std::io::Error::other(format!(
-                        "the operation panicked: {}",
-                        truncate_message(panic_message(&*payload))
-                    )),
+                    std::io::Error::other("the operation panicked"),
                 )))
             }
         }
     }
-}
-
-/// The message of a panic payload, as `panic!` and `assert!` build them.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    if let Some(message) = payload.downcast_ref::<&'static str>() {
-        message
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message
-    } else {
-        "no message"
-    }
-}
-
-/// The longest panic message an error carries. A panic message can quote the
-/// values a statement bound.
-const MAX_PANIC_MESSAGE: usize = 1024;
-
-/// Cuts `message` to its first [`MAX_PANIC_MESSAGE`] bytes, on a character
-/// boundary, and the length of the whole.
-fn truncate_message(message: &str) -> Cow<'_, str> {
-    if message.len() <= MAX_PANIC_MESSAGE {
-        return Cow::Borrowed(message);
-    }
-
-    let mut end = MAX_PANIC_MESSAGE;
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    Cow::Owned(format!(
-        "{}... ({} bytes in all)",
-        &message[..end],
-        message.len()
-    ))
 }
 
 impl<F, T> Drop for RunToCompletion<F, T>
@@ -645,36 +609,4 @@ async fn exec_statement(
     }
 
     Ok(response)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_short_panic_message_is_kept_whole() {
-        assert_eq!(truncate_message("op = Insert"), "op = Insert");
-    }
-
-    #[test]
-    fn a_long_panic_message_is_cut_and_says_so() {
-        let message = format!("op = {}", "x".repeat(100_000));
-        let total = message.len();
-        let cut = truncate_message(&message);
-
-        assert!(cut.starts_with("op = xxx"));
-        assert!(cut.ends_with(&format!("... ({total} bytes in all)")));
-        assert!(cut.len() < 2 * MAX_PANIC_MESSAGE, "{}", cut.len());
-    }
-
-    #[test]
-    fn a_panic_message_is_cut_on_a_character_boundary() {
-        // A three-byte character straddles the limit.
-        let message = format!("{}{}", "a".repeat(MAX_PANIC_MESSAGE - 1), "€".repeat(10));
-        let cut = truncate_message(&message);
-
-        assert!(cut.starts_with(&"a".repeat(MAX_PANIC_MESSAGE - 1)));
-        assert!(cut.contains("bytes in all"));
-        assert!(!cut.contains('€'));
-    }
 }

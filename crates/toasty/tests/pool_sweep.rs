@@ -944,3 +944,29 @@ async fn connection_is_replaced_after_a_statement_panics_in_its_caller() {
     .unwrap();
     assert_eq!(state.connects.load(Ordering::Relaxed), connects_before + 1);
 }
+
+/// A panic message can quote the values a statement bound, and callers log
+/// their errors: the error says that the operation panicked, never what the
+/// panic said.
+#[tokio::test(start_paused = true)]
+async fn an_error_for_a_panic_does_not_carry_its_message() {
+    let (mut db, state) = build_db(1, None, false).await;
+
+    state.exec_panic_tokens.store(1, Ordering::Relaxed);
+    let err = toasty::create!(User {
+        name: "alice",
+        age: 30
+    })
+    .exec(&mut db)
+    .await
+    .unwrap_err();
+
+    let mut text = format!("{err}\n{err:?}\n{err:#?}");
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        text.push_str(&format!("\n{cause}\n{cause:?}"));
+        source = cause.source();
+    }
+    assert!(text.contains("the operation panicked"), "{text}");
+    assert!(!text.contains("mock exec panic"), "{text}");
+}
