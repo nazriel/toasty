@@ -441,6 +441,7 @@ fn bounded_delete_stmt() -> stmt::Statement {
         order_by: Some(stmt::OrderBy::from(stmt::OrderByExpr {
             expr: col(0, 0),
             order: Some(stmt::Direction::Desc),
+            nulls: None,
         })),
         limit: Some(stmt::Limit::Offset(stmt::LimitOffset {
             limit: Expr::from(2i64),
@@ -478,6 +479,7 @@ fn delete_bounded_key_subquery() {
     keys.order_by = Some(stmt::OrderBy::from(stmt::OrderByExpr {
         expr: col(0, 0),
         order: Some(stmt::Direction::Desc),
+        nulls: None,
     }));
     keys.limit = Some(stmt::Limit::Offset(stmt::LimitOffset {
         limit: Expr::from(2i64),
