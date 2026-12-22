@@ -168,6 +168,11 @@ toasty migrate generate --rename-column users.email=mail --drop-column users.nic
 `--rename-table`, `--rename-column` and `--rename-index` take `old=new`;
 `--drop-table`, `--drop-column` and `--drop-index` take the name. A column or
 an index is named `table.name`, with the table's name in the previous snapshot.
+A table in a [database schema](./defining-models.md#table-names) is named
+`schema.table`, in the questions and in the flags, as in
+`--rename-column inventory.items.sku=code`. A value that could mean two tables,
+such as `a.b` when there is a table `a.b` and also a table `b` in a schema `a`,
+is an error.
 Each flag can be repeated. Without a terminal, `generate` never answers a
 question by itself: a question no flag answers is an error that lists the flags
 that would answer it, and a flag that names nothing in the diff is an error

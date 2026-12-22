@@ -1,0 +1,53 @@
+error: expected one of: string literal, `name`, `schema`, `comment`
+ --> tests/ui/table_attr_malformed.rs:2:31
+  |
+2 | #[table(schema = "inventory", label = "items")]
+  |                               ^^^^^
+
+error: `name` must be a non-empty string
+ --> tests/ui/table_attr_malformed.rs:9:16
+  |
+9 | #[table(name = "")]
+  |                ^^
+
+error: `schema` must be a non-empty string
+  --> tests/ui/table_attr_malformed.rs:16:18
+   |
+16 | #[table(schema = "", name = "items")]
+   |                  ^^
+
+error: duplicate table name
+  --> tests/ui/table_attr_malformed.rs:23:25
+   |
+23 | #[table(name = "items", name = "products")]
+   |                         ^^^^
+
+error: duplicate table schema
+  --> tests/ui/table_attr_malformed.rs:30:31
+   |
+30 | #[table(schema = "inventory", schema = "audit")]
+   |                               ^^^^^^
+
+error: unexpected end of input, expected one of: string literal, `name`, `schema`, `comment`
+  --> tests/ui/table_attr_malformed.rs:37:9
+   |
+37 | #[table()]
+   |         ^
+
+error: duplicate table name
+  --> tests/ui/table_attr_malformed.rs:45:1
+   |
+45 | #[table = "products"]
+   | ^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate table schema
+  --> tests/ui/table_attr_malformed.rs:53:1
+   |
+53 | #[table(schema = "audit")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected `table = "table_name"`, `table(schema = "schema_name", name = "table_name")` or `table(comment = "text")`
+  --> tests/ui/table_attr_malformed.rs:60:1
+   |
+60 | #[table = 1]
+   | ^^^^^^^^^^^^

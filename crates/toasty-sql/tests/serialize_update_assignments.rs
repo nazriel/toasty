@@ -75,6 +75,7 @@ fn make_table(id: usize, name: &str, cols: &[(&str, bool)]) -> Table {
     }
     Table {
         id: TableId(id),
+        schema: None,
         name: name.to_string(),
         comment: None,
         columns,

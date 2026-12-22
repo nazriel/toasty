@@ -9,6 +9,8 @@ use toasty::schema::{
 };
 use toasty_core::stmt;
 
+use super::answers::qualified_name;
+
 fn column(table: usize, index: usize, name: &str) -> Column {
     Column {
         id: ColumnId {
@@ -58,6 +60,7 @@ pub(crate) fn table(id: usize, name: &str, columns: &[&str], indices: &[&str]) -
     let primary_key = index(id, 0, &format!("index_{name}_by_id"), 0, true);
     Table {
         id: TableId(id),
+        schema: None,
         name: name.to_string(),
         comment: None,
         columns: std::iter::once("id")
@@ -91,50 +94,47 @@ pub(crate) fn describe(previous: &Schema, next: &Schema, hints: &diff::RenameHin
     let mut lines = Vec::new();
     for item in diff.tables().iter() {
         match item {
-            diff::Table::Create(table) => lines.push(format!("create table {}", table.name)),
-            diff::Table::Drop(table) => lines.push(format!("drop table {}", table.name)),
+            diff::Table::Create(table) => {
+                lines.push(format!("create table {}", qualified_name(table)))
+            }
+            diff::Table::Drop(table) => lines.push(format!("drop table {}", qualified_name(table))),
             diff::Table::Alter {
                 previous,
                 next,
                 columns,
                 indices,
             } => {
+                let (from, to) = (qualified_name(previous), qualified_name(next));
                 if previous.name != next.name {
-                    lines.push(format!("rename table {} to {}", previous.name, next.name));
+                    lines.push(format!("rename table {from} to {to}"));
                 }
                 for column in columns {
                     match column {
-                        diff::Column::Add(c) => {
-                            lines.push(format!("add column {}.{}", next.name, c.name))
-                        }
+                        diff::Column::Add(c) => lines.push(format!("add column {to}.{}", c.name)),
                         diff::Column::Drop(c) => {
-                            lines.push(format!("drop column {}.{}", previous.name, c.name))
+                            lines.push(format!("drop column {from}.{}", c.name))
                         }
                         diff::Column::Alter {
                             previous: a,
                             next: b,
-                        } if a.name != b.name => lines.push(format!(
-                            "rename column {}.{} to {}",
-                            previous.name, a.name, b.name
-                        )),
+                        } if a.name != b.name => {
+                            lines.push(format!("rename column {from}.{} to {}", a.name, b.name))
+                        }
                         diff::Column::Alter { .. } => {}
                     }
                 }
                 for index in indices {
                     match index {
                         diff::Index::Create(i) => {
-                            lines.push(format!("create index {}.{}", next.name, i.name))
+                            lines.push(format!("create index {to}.{}", i.name))
                         }
-                        diff::Index::Drop(i) => {
-                            lines.push(format!("drop index {}.{}", previous.name, i.name))
-                        }
+                        diff::Index::Drop(i) => lines.push(format!("drop index {from}.{}", i.name)),
                         diff::Index::Alter {
                             previous: a,
                             next: b,
-                        } if a.name != b.name => lines.push(format!(
-                            "rename index {}.{} to {}",
-                            previous.name, a.name, b.name
-                        )),
+                        } if a.name != b.name => {
+                            lines.push(format!("rename index {from}.{} to {}", a.name, b.name))
+                        }
                         diff::Index::Alter { .. } => {}
                     }
                 }

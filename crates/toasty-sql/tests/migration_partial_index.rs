@@ -43,6 +43,7 @@ fn schema(filter: Option<&str>) -> Schema {
     Schema {
         tables: vec![Table {
             id: TableId(0),
+            schema: None,
             name: "tokens".to_string(),
             comment: None,
             columns: vec![

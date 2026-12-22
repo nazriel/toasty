@@ -71,6 +71,7 @@ fn root(id: ModelId, name: &str) -> Model {
         },
         table_name: name.to_string(),
         comment: None,
+        table_schema: None,
         indices: vec![Index {
             id: index,
             name: None,

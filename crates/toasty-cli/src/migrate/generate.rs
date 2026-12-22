@@ -1,4 +1,4 @@
-use super::answers::{self, Answer, Answers, Kind, Question};
+use super::answers::{self, Answer, Answers, Kind, Question, qualified_name};
 use crate::{Flavor, Project, extract, theme::dialoguer_theme, utility::is_interactive};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -27,6 +27,9 @@ use toasty::schema::{
 /// instead, which lets the command run without a terminal. Without a terminal,
 /// a question that no flag answers is an error: the command never assumes
 /// that something was dropped.
+///
+/// A table in a database schema is named `schema.name`, in the questions and in
+/// the flags.
 ///
 /// If no schema changes are detected, the command exits without creating any
 /// files.
@@ -124,6 +127,8 @@ fn collect_rename_hints(
     let mut confirmed = ConfirmedDrops::default();
     let mut unanswered = Vec::new();
 
+    answers.refuse_ambiguous(previous_schema, schema)?;
+
     // Every confirmed rename changes the diff, so it is regenerated and the
     // remaining questions asked against the new one.
     loop {
@@ -185,7 +190,8 @@ fn ask_next_rename(
         let diff::Table::Drop(dropped) = item else {
             continue;
         };
-        answers.note_dropped(Kind::Table, None, &dropped.name);
+        let missing = qualified_name(dropped);
+        answers.note_dropped(Kind::Table, None, &missing);
         if added_tables.is_empty() || confirmed.tables.contains(&dropped.id) {
             continue;
         }
@@ -193,8 +199,8 @@ fn ask_next_rename(
         let question = Question {
             kind: Kind::Table,
             scope: None,
-            missing: dropped.name.clone(),
-            candidates: added_tables.iter().map(|t| t.name.clone()).collect(),
+            missing,
+            candidates: added_tables.iter().map(|t| qualified_name(t)).collect(),
         };
         match resolve(question, answers, ask, unanswered)? {
             Answer::Rename(to) => return Ok(Some(Rename::Table(dropped.id, added_tables[to].id))),
@@ -214,6 +220,7 @@ fn ask_next_rename(
         else {
             continue;
         };
+        let scope = qualified_name(previous);
 
         let added_columns: Vec<_> = columns
             .iter()
@@ -228,14 +235,14 @@ fn ask_next_rename(
             let diff::Column::Drop(dropped) = item else {
                 continue;
             };
-            answers.note_dropped(Kind::Column, Some(&previous.name), &dropped.name);
+            answers.note_dropped(Kind::Column, Some(&scope), &dropped.name);
             if added_columns.is_empty() || confirmed_columns.contains(&dropped.id) {
                 continue;
             }
 
             let question = Question {
                 kind: Kind::Column,
-                scope: Some(previous.name.clone()),
+                scope: Some(scope.clone()),
                 missing: dropped.name.clone(),
                 candidates: added_columns.iter().map(|c| c.name.clone()).collect(),
             };
@@ -262,14 +269,14 @@ fn ask_next_rename(
             let diff::Index::Drop(dropped) = item else {
                 continue;
             };
-            answers.note_dropped(Kind::Index, Some(&previous.name), &dropped.name);
+            answers.note_dropped(Kind::Index, Some(&scope), &dropped.name);
             if added_indices.is_empty() || confirmed_indices.contains(&dropped.id) {
                 continue;
             }
 
             let question = Question {
                 kind: Kind::Index,
-                scope: Some(previous.name.clone()),
+                scope: Some(scope.clone()),
                 missing: dropped.name.clone(),
                 candidates: added_indices.iter().map(|i| i.name.clone()).collect(),
             };
@@ -310,9 +317,9 @@ pub(super) fn carry_comments(
             .get_table(previous_table.id)
             .map(|id| id.0)
             .or_else(|| {
-                next.tables
-                    .iter()
-                    .position(|table| table.name == previous_table.name)
+                next.tables.iter().position(|table| {
+                    table.schema == previous_table.schema && table.name == previous_table.name
+                })
             });
         let Some(next_table_index) = next_table_index else {
             continue;
@@ -556,6 +563,7 @@ mod tests {
         Schema {
             tables: vec![Table {
                 id: TableId(0),
+                schema: None,
                 name: "users".to_string(),
                 comment: table_comment.map(str::to_string),
                 primary_key: PrimaryKey {
@@ -605,6 +613,39 @@ mod tests {
         assert_eq!(comments(&next), (None, None));
     }
 
+    #[test]
+    fn carry_comments_matches_tables_by_schema_and_name() {
+        let two_schemas = |first: &str, second: &str| {
+            let mut tables = vec![
+                schema(Some(first), None).tables.remove(0),
+                schema(Some(second), None).tables.remove(0),
+            ];
+            tables[0].schema = Some("inventory".to_string());
+            tables[1].schema = Some("audit".to_string());
+            tables[1].id = TableId(1);
+            Schema { tables }
+        };
+        let previous = two_schemas("Stock", "History");
+        let mut next = two_schemas("Declared", "Declared");
+        // The order of the next tables says nothing about which is which.
+        next.tables.swap(0, 1);
+
+        carry_comments(&previous, &mut next, &diff::RenameHints::new());
+
+        let comments: Vec<_> = next
+            .tables
+            .iter()
+            .map(|table| (table.schema.as_deref(), table.comment.as_deref()))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                (Some("audit"), Some("History")),
+                (Some("inventory"), Some("Stock"))
+            ]
+        );
+    }
+
     /// The questions about renames, answered by flags and at the terminal.
     mod rename_questions {
         use super::*;
@@ -635,6 +676,116 @@ mod tests {
                 schema(vec![table(0, "users", &["email", "name"], &[])]),
                 schema(vec![table(0, "users", &["mail", "name"], &[])]),
             )
+        }
+
+        fn in_schema(schema: &str, table: Table) -> Table {
+            Table {
+                schema: Some(schema.to_string()),
+                ..table
+            }
+        }
+
+        #[test]
+        fn a_flag_names_a_table_in_a_schema_as_schema_dot_name() {
+            let previous = schema(vec![
+                in_schema("inventory", table(0, "items", &["sku"], &[])),
+                in_schema("audit", table(1, "items", &["sku"], &[])),
+            ]);
+            let next = schema(vec![
+                in_schema("inventory", table(0, "items", &["code"], &[])),
+                in_schema("audit", table(1, "items", &["label"], &[])),
+            ]);
+            let mut answers = flags(
+                &[],
+                &["inventory.items.sku=code"],
+                &[],
+                &[],
+                &["audit.items.sku"],
+                &[],
+            );
+
+            let hints = collect_rename_hints(&previous, &next, &mut answers, None).unwrap();
+
+            assert_eq!(
+                describe(&previous, &next, &hints),
+                [
+                    "rename column inventory.items.sku to code",
+                    "drop column audit.items.sku",
+                    "add column audit.items.label"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_question_about_a_table_in_a_schema_names_its_schema() {
+            let previous = schema(vec![in_schema("audit", table(0, "users", &[], &[]))]);
+            let next = schema(vec![in_schema("audit", table(0, "accounts", &[], &[]))]);
+            let mut answers = Answers::default();
+
+            let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                .err()
+                .unwrap()
+                .to_string();
+
+            assert!(
+                err.contains(
+                    "--rename-table audit.users=audit.accounts, or --drop-table audit.users"
+                ),
+                "{err}"
+            );
+        }
+
+        /// `a.b` spells both the table `b` in the schema `a` and a table named
+        /// `a.b`, so a flag with that value could mean either.
+        #[test]
+        fn a_flag_that_could_mean_two_tables_is_an_error() {
+            let two = || {
+                schema(vec![
+                    in_schema("a", table(0, "b", &["email"], &["by_email"])),
+                    table(1, "a.b", &["email"], &["by_email"]),
+                ])
+            };
+            let one = schema(vec![table(0, "users", &["email"], &[])]);
+
+            for (previous, next, mut answers) in [
+                (two(), one.clone(), flags(&[], &[], &[], &["a.b"], &[], &[])),
+                (
+                    two(),
+                    one.clone(),
+                    flags(&["a.b=users"], &[], &[], &[], &[], &[]),
+                ),
+                (
+                    two(),
+                    one.clone(),
+                    flags(&[], &["a.b.email=mail"], &[], &[], &[], &[]),
+                ),
+                (
+                    two(),
+                    one.clone(),
+                    flags(&[], &[], &[], &[], &["a.b.email"], &[]),
+                ),
+                (
+                    two(),
+                    one.clone(),
+                    flags(&[], &[], &[], &[], &[], &["a.b.by_email"]),
+                ),
+                // The new name of a renamed table.
+                (
+                    one.clone(),
+                    two(),
+                    flags(&["users=a.b"], &[], &[], &[], &[], &[]),
+                ),
+            ] {
+                let err = collect_rename_hints(&previous, &next, &mut answers, None)
+                    .err()
+                    .unwrap()
+                    .to_string();
+
+                assert!(
+                    err.contains("could mean the table \"b\" in schema \"a\" or the table \"a.b\""),
+                    "{err}"
+                );
+            }
         }
 
         #[test]

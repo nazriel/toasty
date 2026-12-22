@@ -13,6 +13,10 @@ pub(crate) struct ModelAttr {
 
     /// Optional database table comment.
     pub(crate) comment: Option<syn::LitStr>,
+
+    /// Optional database schema the table lives in, from
+    /// `#[table(schema = "...")]`
+    pub(crate) table_schema: Option<syn::LitStr>,
 }
 
 impl ModelAttr {
@@ -69,6 +73,14 @@ impl ModelAttr {
                             }
                         }
 
+                        if let Some(schema) = table_attr.schema {
+                            if self.table_schema.is_some() {
+                                errs.push(syn::Error::new_spanned(attr, "duplicate table schema"));
+                            } else {
+                                self.table_schema = Some(schema);
+                            }
+                        }
+
                         if let Some(comment) = table_attr.comment {
                             if self.comment.is_some() {
                                 errs.push(syn::Error::new_spanned(attr, "duplicate table comment"));
@@ -92,6 +104,7 @@ impl ModelAttr {
 
 struct TableAttr {
     name: Option<syn::LitStr>,
+    schema: Option<syn::LitStr>,
     comment: Option<syn::LitStr>,
 }
 
@@ -109,6 +122,7 @@ impl TableAttr {
 
                 Ok(Self {
                     name: Some(lit.clone()),
+                    schema: None,
                     comment: None,
                 })
             }
@@ -122,6 +136,7 @@ impl syn::parse::Parse for TableAttr {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut result = Self {
             name: None,
+            schema: None,
             comment: None,
         };
 
@@ -132,14 +147,21 @@ impl syn::parse::Parse for TableAttr {
                 if result.name.is_some() {
                     return Err(syn::Error::new(input.span(), "duplicate table name"));
                 }
-                result.name = Some(input.parse()?);
+                result.name = Some(non_empty("name", input.parse()?)?);
             } else if lookahead.peek(kw::name) {
                 if result.name.is_some() {
                     return Err(syn::Error::new(input.span(), "duplicate table name"));
                 }
                 let _name_token: kw::name = input.parse()?;
                 let _eq_token: syn::Token![=] = input.parse()?;
-                result.name = Some(input.parse()?);
+                result.name = Some(non_empty("name", input.parse()?)?);
+            } else if lookahead.peek(kw::schema) {
+                if result.schema.is_some() {
+                    return Err(syn::Error::new(input.span(), "duplicate table schema"));
+                }
+                let _schema_token: kw::schema = input.parse()?;
+                let _eq_token: syn::Token![=] = input.parse()?;
+                result.schema = Some(non_empty("schema", input.parse()?)?);
             } else if lookahead.peek(kw::comment) {
                 if result.comment.is_some() {
                     return Err(syn::Error::new(input.span(), "duplicate table comment"));
@@ -162,14 +184,28 @@ impl syn::parse::Parse for TableAttr {
     }
 }
 
+/// Refuses an empty table or schema name, which no database accepts. The name
+/// is taken whole: a dot is part of it, not a separator.
+fn non_empty(key: &str, value: syn::LitStr) -> syn::Result<syn::LitStr> {
+    if value.value().is_empty() {
+        return Err(syn::Error::new_spanned(
+            &value,
+            format!("`{key}` must be a non-empty string"),
+        ));
+    }
+    Ok(value)
+}
+
 fn expected_table_attr(attr: &syn::Attribute) -> syn::Error {
     syn::Error::new_spanned(
         attr,
-        "expected `table = \"table_name\"` or `table(comment = \"text\")`",
+        "expected `table = \"table_name\"`, `table(schema = \"schema_name\", name = \"table_name\")` \
+         or `table(comment = \"text\")`",
     )
 }
 
 mod kw {
     syn::custom_keyword!(comment);
     syn::custom_keyword!(name);
+    syn::custom_keyword!(schema);
 }

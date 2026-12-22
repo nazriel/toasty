@@ -28,6 +28,7 @@ fn make_column(table: usize, index: usize, name: &str, comment: Option<&str>) ->
 fn make_table(comment: Option<&str>, columns: Vec<Column>) -> Table {
     Table {
         id: TableId(0),
+        schema: None,
         name: "users".to_string(),
         comment: comment.map(str::to_string),
         primary_key: PrimaryKey {

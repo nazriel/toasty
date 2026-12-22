@@ -39,6 +39,7 @@ fn children_schema() -> Schema {
     Schema {
         tables: vec![Table {
             id: TableId(0),
+            schema: None,
             name: "children".to_string(),
             comment: None,
             columns: vec![column(0, "id"), column(1, "parent_id")],

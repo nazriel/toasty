@@ -19,6 +19,7 @@ impl Expand<'_> {
             .as_ref()
             .map(|comment| quote! { Some(#comment.to_string()) })
             .unwrap_or_else(|| quote! { None });
+        let table_schema = self.expand_table_schema();
 
         let model = match &self.model.kind {
             ModelKind::Root(root) => {
@@ -44,6 +45,7 @@ impl Expand<'_> {
                             fields: #fields,
                             primary_key: #primary_key,
                             table_name: #table_name,
+                            table_schema: #table_schema,
                             indices: #indices,
                             version_field: #version_field,
                         }
@@ -406,6 +408,16 @@ impl Expand<'_> {
         };
 
         quote! { #table_name.to_string() }
+    }
+
+    fn expand_table_schema(&self) -> TokenStream {
+        match &self.model.table_schema {
+            Some(schema) => {
+                let schema = schema.value();
+                quote! { ::std::option::Option::Some(#schema.to_string()) }
+            }
+            None => quote! { ::std::option::Option::None },
+        }
     }
 }
 

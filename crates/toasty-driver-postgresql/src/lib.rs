@@ -475,7 +475,7 @@ impl Connection {
 
         if table.comment.is_some() {
             let sql = serializer.serialize(&sql::Statement::set_table_comment(
-                table.name.as_str(),
+                table,
                 table.comment.as_deref(),
             ));
             self.client
@@ -489,7 +489,7 @@ impl Connection {
                 continue;
             }
             let sql = serializer.serialize(&sql::Statement::set_column_comment(
-                table.name.as_str(),
+                table,
                 column,
                 &Capability::POSTGRESQL,
             ));
@@ -593,11 +593,15 @@ impl toasty_core::driver::Connection for Connection {
         for table in &schema.db.tables {
             for column in &table.columns {
                 if let Some(type_enum) = column.storage_ty.named_enum()
-                    && created_enum_types.insert(type_enum.name.clone())
+                    && created_enum_types.insert((&type_enum.schema, &type_enum.name))
                 {
                     let sql = serializer.serialize(&sql::Statement::create_enum_type(type_enum));
 
-                    tracing::debug!(enum_type = ?type_enum.name, "creating enum type");
+                    tracing::debug!(
+                        enum_schema = ?type_enum.schema,
+                        enum_type = ?type_enum.name,
+                        "creating enum type"
+                    );
                     self.client
                         .execute(&sql, &[])
                         .await
@@ -607,7 +611,7 @@ impl toasty_core::driver::Connection for Connection {
         }
 
         for table in &schema.db.tables {
-            tracing::debug!(table = %table.name, "creating table");
+            tracing::debug!(schema = ?table.schema, table = %table.name, "creating table");
             self.create_table(&schema.db, table).await?;
         }
         Ok(())

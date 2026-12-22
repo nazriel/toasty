@@ -41,7 +41,7 @@ mod variant;
 pub(crate) use variant::Variant;
 
 mod column;
-pub(crate) use column::{Column, ColumnType, VariantValue};
+pub(crate) use column::{Column, ColumnType, EnumTypeName, VariantValue};
 
 mod comment;
 pub(crate) use comment::validate_comment;

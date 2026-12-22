@@ -48,6 +48,7 @@ fn make_table(id: usize, name: &str, columns: Vec<Column>) -> Table {
 
     Table {
         id: TableId(id),
+        schema: None,
         name: name.to_string(),
         comment: None,
         columns,
@@ -111,6 +112,7 @@ fn render_type(flavor: &str, storage_ty: Type) -> Vec<String> {
 
 fn make_enum_type(name: Option<&str>, variants: &[&str]) -> TypeEnum {
     TypeEnum {
+        schema: None,
         name: name.map(|s| s.to_string()),
         variants: variants
             .iter()

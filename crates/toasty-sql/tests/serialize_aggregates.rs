@@ -35,6 +35,7 @@ fn orders_schema() -> Schema {
     Schema {
         tables: vec![Table {
             id: TableId(0),
+            schema: None,
             name: "orders".to_string(),
             comment: None,
             columns: vec![

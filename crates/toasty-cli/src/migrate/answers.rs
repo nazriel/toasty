@@ -3,6 +3,21 @@
 
 use anyhow::{Result, bail};
 use std::fmt;
+use toasty::schema::db::{Schema, Table};
+
+/// A table's name as the questions and the flags spell it: `schema.name` for a
+/// table in a database schema, `name` otherwise.
+pub(crate) fn qualified_name(table: &Table) -> String {
+    target(table.schema.as_deref(), &table.name)
+}
+
+/// `name`, or `scope.name`.
+fn target(scope: Option<&str>, name: &str) -> String {
+    match scope {
+        None => name.to_string(),
+        Some(scope) => format!("{scope}.{name}"),
+    }
+}
 
 /// What a question is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +64,8 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
     pub kind: Kind,
-    /// The table a column or index belongs to, by its name in the previous
-    /// snapshot. `None` for a table.
+    /// The table a column or index belongs to, by its [`qualified_name`] in
+    /// the previous snapshot. `None` for a table.
     pub scope: Option<String>,
     pub missing: String,
     /// The names it could have been renamed to.
@@ -97,10 +112,7 @@ impl Question {
 
     /// `name`, or `table.name` for a column or an index.
     fn target(&self) -> String {
-        match &self.scope {
-            None => self.missing.clone(),
-            Some(scope) => format!("{scope}.{}", self.missing),
-        }
+        target(self.scope.as_deref(), &self.missing)
     }
 }
 
@@ -130,8 +142,9 @@ fn capitalize(word: &str) -> String {
 #[derive(Debug)]
 struct Entry {
     kind: Kind,
-    scope: Option<String>,
-    name: String,
+    /// What is missing, as the flag names it: a table, or `table.name`. It is
+    /// compared whole, because a dot can be part of either name.
+    target: String,
     /// The new name; `None` for a drop.
     to: Option<String>,
     /// The flag as it was written, for error messages.
@@ -148,7 +161,7 @@ pub(crate) struct Answers {
 impl Answers {
     /// Parses the flags' values. A rename is `old=new`; a drop is the name.
     /// A column or an index is named `table.name`, the table by its name in the
-    /// previous snapshot.
+    /// previous snapshot. A table in a database schema is `schema.table`.
     pub fn parse(
         rename_tables: &[String],
         rename_columns: &[String],
@@ -188,23 +201,18 @@ impl Answers {
     }
 
     fn push(&mut self, kind: Kind, target: &str, to: Option<&str>, flag: String) -> Result<()> {
-        let (scope, name) = if kind.scoped() {
-            match target.split_once('.') {
-                Some((scope, name)) if !scope.is_empty() && !name.is_empty() => {
-                    (Some(scope.to_string()), name)
-                }
-                _ => bail!("{flag}: expected {}", expected(kind, to.is_some())),
-            }
-        } else if target.is_empty() {
-            bail!("{flag}: expected {}", expected(kind, to.is_some()));
+        let well_formed = if kind.scoped() {
+            matches!(target.split_once('.'), Some((table, name)) if !table.is_empty() && !name.is_empty())
         } else {
-            (None, target)
+            !target.is_empty()
         };
+        if !well_formed {
+            bail!("{flag}: expected {}", expected(kind, to.is_some()));
+        }
 
         self.entries.push(Entry {
             kind,
-            scope,
-            name: name.to_string(),
+            target: target.to_string(),
             to: to.map(str::to_string),
             flag,
             used: false,
@@ -212,15 +220,45 @@ impl Answers {
         Ok(())
     }
 
+    /// Fails on a flag whose value could mean either of two tables. A dot can
+    /// be part of a name, so `a.b` spells both the table `b` in the schema `a`
+    /// and a table named `a.b`.
+    pub fn refuse_ambiguous(&self, previous: &Schema, next: &Schema) -> Result<()> {
+        for entry in &self.entries {
+            let meant = previous.tables.iter().filter(|table| {
+                let name = qualified_name(table);
+                let item = || entry.target.strip_prefix(&name)?.strip_prefix('.');
+                match entry.kind {
+                    Kind::Table => entry.target == name,
+                    Kind::Column => {
+                        item().is_some_and(|item| table.columns.iter().any(|c| c.name == item))
+                    }
+                    Kind::Index => {
+                        item().is_some_and(|item| table.indices.iter().any(|i| i.name == item))
+                    }
+                }
+            });
+            refuse_two_tables(&entry.flag, meant)?;
+
+            if let (Kind::Table, Some(to)) = (entry.kind, &entry.to) {
+                let meant = next
+                    .tables
+                    .iter()
+                    .filter(|table| qualified_name(table) == *to);
+                refuse_two_tables(&entry.flag, meant)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Looks for the flag that answers `question`. `None` if there is none.
     pub fn answer(&mut self, question: &Question) -> Result<Option<Answer>> {
+        let target = question.target();
         let matching: Vec<_> = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.kind == question.kind && e.scope == question.scope && e.name == question.missing
-            })
+            .filter(|(_, e)| e.kind == question.kind && e.target == target)
             .map(|(i, _)| i)
             .collect();
 
@@ -259,12 +297,9 @@ impl Answers {
     /// Records that the diff drops this item, whether or not it is a
     /// question. A drop flag for it is then not left over.
     pub fn note_dropped(&mut self, kind: Kind, scope: Option<&str>, name: &str) {
+        let target = target(scope, name);
         for entry in &mut self.entries {
-            if entry.to.is_none()
-                && entry.kind == kind
-                && entry.scope.as_deref() == scope
-                && entry.name == name
-            {
+            if entry.to.is_none() && entry.kind == kind && entry.target == target {
                 entry.used = true;
             }
         }
@@ -292,6 +327,21 @@ impl Answers {
             unused.join("\n")
         );
     }
+}
+
+fn refuse_two_tables<'a>(flag: &str, mut tables: impl Iterator<Item = &'a Table>) -> Result<()> {
+    let describe = |table: &Table| match &table.schema {
+        Some(schema) => format!("the table \"{}\" in schema \"{schema}\"", table.name),
+        None => format!("the table \"{}\"", table.name),
+    };
+    if let (Some(first), Some(second)) = (tables.next(), tables.next()) {
+        bail!(
+            "{flag}: could mean {} or {}; leave the flag out and answer at a terminal",
+            describe(first),
+            describe(second),
+        );
+    }
+    Ok(())
 }
 
 fn expected(kind: Kind, rename: bool) -> String {
