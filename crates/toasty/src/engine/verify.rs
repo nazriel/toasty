@@ -217,6 +217,7 @@ impl stmt::Visit for Verify<'_, '_> {
         stmt::visit::visit_stmt_delete(self, i);
 
         self.verify_bounded_or_counted_delete(i);
+        self.verify_delete_order_by(i);
 
         // Reading the removed records back needs `DELETE ... RETURNING`. A
         // counted delete is served from the affected-row count instead.
@@ -400,14 +401,21 @@ impl Verify<'_, '_> {
         }
     }
 
-    /// `NULLS FIRST` / `NULLS LAST` and an ordering by a related record's
-    /// value are SQL. A related value, and a field read through `belongs_to`,
-    /// also have no column of the query's own table to read a cursor from, so
-    /// they order an offset page but not a cursor page.
+    /// A field through a `has_one`, `has_many` or `via` relation is not an
+    /// ordering. `NULLS FIRST` / `NULLS LAST` and an ordering by a related
+    /// record's value are SQL. A related value, and a field read through
+    /// `belongs_to`, also have no column of the query's own table to read a
+    /// cursor from, so they order an offset page but not a cursor page.
     fn verify_order_by(&mut self, i: &stmt::Query) {
         let Some(order_by) = i.order_by.as_ref() else {
             return;
         };
+
+        if let stmt::ExprSet::Select(select) = &i.body
+            && let Some(source) = select.source.as_model()
+        {
+            self.verify_order_by_paths(source.id, order_by);
+        }
 
         let has_nulls = order_by.exprs.iter().any(|expr| expr.nulls.is_some());
         let has_subquery = order_by
@@ -454,6 +462,58 @@ impl Verify<'_, '_> {
                  use limit and offset instead",
             ));
         }
+    }
+
+    /// The ordering of a bounded delete picks the records it removes, so it
+    /// must not be lost. A delete reads its own table alone, without the join
+    /// a query reads a `belongs_to` field with, so a path through any relation
+    /// would lower to `NULL`. An ordering by a subquery is rejected by the
+    /// planner, with the same error.
+    fn verify_delete_order_by(&mut self, i: &stmt::Delete) {
+        let Some(order_by) = i.order_by.as_ref().filter(|_| i.is_bounded()) else {
+            return;
+        };
+
+        let model = i.from.model_id_unwrap();
+        if order_by.exprs.iter().any(|order_by_expr| {
+            self.reads_through_belongs_to(model, &order_by_expr.expr)
+                || self
+                    .has_relation_on_path(model, &order_by_expr.expr)
+                    .is_some()
+        }) {
+            self.record(Error::unsupported_feature(
+                "bounded deletes only support filters and ordering on the target model's own fields",
+            ));
+        }
+    }
+
+    /// Rejects an ordering by a field through a `has_one`, `has_many` or
+    /// `via` relation. A row's own table and the records its foreign keys
+    /// point at hold no such column: it would lower to `NULL`, and the query
+    /// would return its rows unordered.
+    fn verify_order_by_paths(&mut self, model: ModelId, order_by: &stmt::OrderBy) {
+        for order_by_expr in &order_by.exprs {
+            if let Some(relation) = self.has_relation_on_path(model, &order_by_expr.expr) {
+                self.record(Error::unsupported_feature(format!(
+                    "ordering by a field through the relation `{}` is not supported; \
+                     order by a value of the related record with `Query::value_for`",
+                    relation.name,
+                )));
+            }
+        }
+    }
+
+    /// The first `has_one`, `has_many` or `via` relation the path `expr` from
+    /// `model` names, if any.
+    fn has_relation_on_path(&self, model: ModelId, expr: &stmt::Expr) -> Option<&app::Field> {
+        let mut error = None;
+        VerifyExpr {
+            schema: self.schema,
+            capability: self.capability,
+            model,
+            error: &mut error,
+        }
+        .has_relation_on_path(expr)
     }
 
     /// Whether `expr` is a path from `model` that steps through a
@@ -1259,6 +1319,37 @@ impl<'a> VerifyExpr<'a, '_> {
         };
 
         field.map(PathTarget::Field)
+    }
+
+    /// The first `has_one`, `has_many` or `via` relation the expression path
+    /// `expr` names, if any.
+    fn has_relation_on_path(&self, expr: &stmt::Expr) -> Option<&'a app::Field> {
+        let has_relation = |target: &PathTarget<'a>| match target {
+            PathTarget::Field(field)
+                if matches!(field.ty, app::FieldTy::Has(_) | app::FieldTy::Via(_)) =>
+            {
+                Some(*field)
+            }
+            _ => None,
+        };
+
+        match expr {
+            stmt::Expr::Reference(_) => has_relation(&self.resolve_expr_path(expr)?),
+            stmt::Expr::Project(project) => {
+                self.has_relation_on_path(&project.base).or_else(|| {
+                    let mut target = self.resolve_expr_path(&project.base)?;
+                    for step in project.projection.as_slice() {
+                        target = self.resolve_expr_step(target, *step)?;
+                        if let Some(field) = has_relation(&target) {
+                            return Some(field);
+                        }
+                    }
+                    None
+                })
+            }
+            stmt::Expr::Variant(variant) => self.has_relation_on_path(&variant.base),
+            _ => None,
+        }
     }
 
     /// Whether `expr` is an expression path rooted at a field reference in

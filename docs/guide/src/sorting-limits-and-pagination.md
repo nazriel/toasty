@@ -195,6 +195,11 @@ sorted record: when it selects more, SQLite uses the first it finds, while
 PostgreSQL and MySQL fail the query. Combine it with `.nulls_last()` or
 `.nulls_first()`, since a record without a match sorts as `NULL`.
 
+A field of the record a `belongs_to` relation points at needs no
+`value_for`: `Todo::fields().user().name().asc()` sorts by it. A field through
+a `has_one`, `has_many` or `via` relation is rejected as an ordering with an
+unsupported-feature error; use `value_for` there.
+
 Sorting by a related value works on SQL databases with `.limit()` and
 `.offset()`. It is not available with cursor pagination, which has no column
 to read the next cursor from, nor in a filter, nor on DynamoDB; each of these
