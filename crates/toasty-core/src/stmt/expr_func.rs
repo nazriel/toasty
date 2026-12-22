@@ -1,4 +1,4 @@
-use super::{Expr, FuncCount, FuncJsonExtract, FuncLastInsertId, FuncUnnest};
+use super::{Expr, FuncAggregate, FuncCount, FuncJsonExtract, FuncLastInsertId, FuncUnnest};
 
 /// A function call expression.
 ///
@@ -10,6 +10,7 @@ use super::{Expr, FuncCount, FuncJsonExtract, FuncLastInsertId, FuncUnnest};
 /// ```text
 /// count(*)           // counts all rows
 /// count(field)       // counts non-null values
+/// sum(field)         // adds the non-null values
 /// last_insert_id()   // MySQL: get the last auto-increment ID
 /// unnest(array)       // PostgreSQL: expands an array into rows
 /// ```
@@ -17,6 +18,9 @@ use super::{Expr, FuncCount, FuncJsonExtract, FuncLastInsertId, FuncUnnest};
 pub enum ExprFunc {
     /// The `count` aggregate function.
     Count(FuncCount),
+
+    /// The `sum`, `avg`, `min` and `max` aggregate functions.
+    Aggregate(FuncAggregate),
 
     /// The `LAST_INSERT_ID()` function (MySQL-specific).
     ///

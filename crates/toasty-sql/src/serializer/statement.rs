@@ -734,6 +734,10 @@ impl ToSql for &stmt::GroupBy {
         if !self.is_implicit() {
             fmt!(f, " GROUP BY " Comma(&self.exprs));
         }
+
+        if let Some(having) = &self.having {
+            fmt!(f, " HAVING " having);
+        }
     }
 }
 

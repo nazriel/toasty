@@ -1,6 +1,6 @@
 use std::fmt;
 
-use super::{Delete, Expr, ExprSetOp, Insert, Select, SourceModel, Update, Values};
+use super::{Delete, Expr, ExprSetOp, GroupBy, Insert, Select, SourceModel, Update, Values};
 use crate::schema::db::TableId;
 
 /// A set of rows produced by a query, set operation, or explicit values.
@@ -119,11 +119,15 @@ impl ExprSet {
     ///
     /// This is either an empty `VALUES` or a select whose filter is `false`.
     /// A [scalar aggregate](Select::is_scalar_aggregate) select still produces one row over no
-    /// input, so it is never empty.
+    /// input, so it is never empty. Neither is one with a `HAVING` predicate, which only the
+    /// database can evaluate.
     pub fn is_empty(&self) -> bool {
         match self {
             ExprSet::Values(values) => values.is_empty(),
-            ExprSet::Select(select) => select.filter.is_false() && !select.is_scalar_aggregate(),
+            ExprSet::Select(select) => {
+                let one_group = select.group_by.as_ref().is_some_and(GroupBy::is_implicit);
+                select.filter.is_false() && !one_group
+            }
             _ => false,
         }
     }

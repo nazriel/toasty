@@ -193,6 +193,7 @@ fn select_group_by() {
             distinct: false,
             group_by: Some(stmt::GroupBy {
                 exprs: vec![col(0, 0)],
+                having: None,
             }),
         };
         stmt::Statement::Query(stmt::Query::builder(select).build())

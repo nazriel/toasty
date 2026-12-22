@@ -58,11 +58,21 @@ impl Select {
         }
     }
 
+    /// Returns `true` if the select groups its rows by keys (`GROUP BY`) or
+    /// filters groups (`HAVING`).
+    pub fn is_grouped(&self) -> bool {
+        self.group_by
+            .as_ref()
+            .is_some_and(|group_by| !group_by.is_implicit() || group_by.having.is_some())
+    }
+
     /// Returns `true` if the select is a scalar aggregate: an aggregate with
-    /// implicit grouping, which yields exactly one row even when no source
-    /// rows match.
+    /// implicit grouping and no `HAVING`, which yields exactly one row even
+    /// when no source rows match.
     pub fn is_scalar_aggregate(&self) -> bool {
-        self.group_by.as_ref().is_some_and(GroupBy::is_implicit)
+        self.group_by
+            .as_ref()
+            .is_some_and(|group_by| group_by.is_implicit() && group_by.having.is_none())
     }
 
     /// Adds an association include to the returning clause.

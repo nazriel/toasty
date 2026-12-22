@@ -12,6 +12,10 @@ use crate::stmt::{Expr, Node, Visit, VisitMut};
 /// - With keys (`GROUP BY a, b`), the select yields one row per distinct key,
 ///   so no source rows means no output rows.
 ///
+/// A `HAVING` predicate then keeps the groups it holds for. With implicit
+/// grouping it decides whether the one row is returned, also over no source
+/// rows.
+///
 /// # Examples
 ///
 /// ```
@@ -23,12 +27,19 @@ use crate::stmt::{Expr, Node, Visit, VisitMut};
 pub struct GroupBy {
     /// The grouping keys. Empty for implicit grouping.
     pub exprs: Vec<Expr>,
+
+    /// The filter applied to each group (`HAVING` clause). It may read the
+    /// grouping keys and aggregates over the group.
+    pub having: Option<Expr>,
 }
 
 impl GroupBy {
     /// Implicit grouping: all source rows form a single group.
     pub fn implicit() -> Self {
-        Self { exprs: vec![] }
+        Self {
+            exprs: vec![],
+            having: None,
+        }
     }
 
     /// Returns `true` for implicit grouping (no `GROUP BY` keys).

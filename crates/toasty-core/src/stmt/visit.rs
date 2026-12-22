@@ -6,11 +6,11 @@ use super::{
     ExprExists, ExprFunc, ExprInList, ExprInSubquery, ExprIncoming, ExprIntersects, ExprIsNull,
     ExprIsSuperset, ExprIsVariant, ExprLength, ExprLet, ExprLike, ExprList, ExprMap, ExprMatch,
     ExprNot, ExprOr, ExprProject, ExprRecord, ExprReference, ExprSet, ExprSetOp, ExprStartsWith,
-    ExprStmt, ExprVariant, Filter, FuncCount, FuncJsonExtract, FuncLastInsertId, FuncUnnest,
-    GroupBy, Include, Insert, InsertTarget, Join, JoinOp, Limit, LimitCursor, LimitOffset, Node,
-    OrderBy, OrderByExpr, Path, Projection, Query, Returning, Select, Source, SourceModel,
-    SourceTable, SourceTableId, Statement, TableDerived, TableFactor, TableRef, TableWithJoins,
-    Type, Update, UpdateTarget, Value, ValueRecord, Values, With,
+    ExprStmt, ExprVariant, Filter, FuncAggregate, FuncCount, FuncJsonExtract, FuncLastInsertId,
+    FuncUnnest, GroupBy, Include, Insert, InsertTarget, Join, JoinOp, Limit, LimitCursor,
+    LimitOffset, Node, OrderBy, OrderByExpr, Path, Projection, Query, Returning, Select, Source,
+    SourceModel, SourceTable, SourceTableId, Statement, TableDerived, TableFactor, TableRef,
+    TableWithJoins, Type, Update, UpdateTarget, Value, ValueRecord, Values, With,
 };
 
 /// Immutable visitor trait for the statement AST.
@@ -167,6 +167,13 @@ pub trait Visit {
     /// The default implementation delegates to [`visit_expr_func`].
     fn visit_expr_func(&mut self, i: &ExprFunc) {
         visit_expr_func(self, i);
+    }
+
+    /// Visits a [`FuncAggregate`] node.
+    ///
+    /// The default implementation delegates to [`visit_expr_func_aggregate`].
+    fn visit_expr_func_aggregate(&mut self, i: &FuncAggregate) {
+        visit_expr_func_aggregate(self, i);
     }
 
     /// Visits a [`FuncCount`] node.
@@ -666,6 +673,10 @@ impl<V: Visit> Visit for &mut V {
         Visit::visit_expr_func(&mut **self, i);
     }
 
+    fn visit_expr_func_aggregate(&mut self, i: &FuncAggregate) {
+        Visit::visit_expr_func_aggregate(&mut **self, i);
+    }
+
     fn visit_expr_func_count(&mut self, i: &FuncCount) {
         Visit::visit_expr_func_count(&mut **self, i);
     }
@@ -1096,6 +1107,7 @@ where
 {
     match node {
         ExprFunc::Count(func) => v.visit_expr_func_count(func),
+        ExprFunc::Aggregate(func) => v.visit_expr_func_aggregate(func),
         ExprFunc::JsonExtract(func) => v.visit_expr_func_json_extract(func),
         ExprFunc::LastInsertId(func) => v.visit_expr_func_last_insert_id(func),
         ExprFunc::Unnest(func) => v.visit_expr_func_unnest(func),
@@ -1115,6 +1127,14 @@ where
     V: Visit + ?Sized,
 {
     v.visit_expr(&node.base);
+}
+
+/// Default traversal for [`FuncAggregate`] nodes. Visits the argument expression.
+pub fn visit_expr_func_aggregate<V>(v: &mut V, node: &FuncAggregate)
+where
+    V: Visit + ?Sized,
+{
+    v.visit_expr(&node.arg);
 }
 
 /// Default traversal for [`FuncCount`] nodes. Visits the optional argument and filter expressions.
@@ -1367,13 +1387,17 @@ where
     v.visit_projection(&node.projection);
 }
 
-/// Default traversal for [`GroupBy`] nodes. Visits each grouping key.
+/// Default traversal for [`GroupBy`] nodes. Visits each grouping key, then the
+/// `HAVING` predicate.
 pub fn visit_group_by<V>(v: &mut V, node: &GroupBy)
 where
     V: Visit + ?Sized,
 {
     for expr in &node.exprs {
         v.visit_expr(expr);
+    }
+    if let Some(having) = &node.having {
+        v.visit_expr(having);
     }
 }
 
