@@ -183,6 +183,9 @@ fn refine_query(query: &stmt::Query, cx: &Cx<'_>, params: &mut [Param]) {
         stmt::ExprSet::Select(select) => {
             refine_source(&select.source, &cx, params);
             refine_filter(&select.filter, &cx, params);
+            if let Some(having) = select.group_by.as_ref().and_then(|g| g.having.as_ref()) {
+                synthesize(having, &cx, params);
+            }
         }
         stmt::ExprSet::Values(values) => {
             for row in &values.rows {
@@ -422,6 +425,12 @@ fn synthesize_func(func: &stmt::ExprFunc, cx: &Cx<'_>, params: &mut [Param]) -> 
             Ty::Inferred(db::Type::List(elem)) => Ty::Inferred(*elem),
             Ty::Unknown => Ty::Unknown,
             ty => panic!("unnest argument must be a list; ty={ty:?}"),
+        },
+        // `AVG` is serialized as a double; the other aggregates return the
+        // type of the column they read.
+        stmt::ExprFunc::Aggregate(func) => match func.func {
+            stmt::AggregateFunc::Avg => Ty::Inferred(db::Type::Float(8)),
+            _ => synthesize(&func.arg, cx, params),
         },
         _ => Ty::Unknown,
     }

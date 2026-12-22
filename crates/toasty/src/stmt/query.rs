@@ -1,3 +1,4 @@
+use super::aggregate::contains_aggregate;
 use super::{
     Delete, Expr, IntoExpr, IntoStatement, List, RelationInsert, RelationRemove, Statement, Value,
 };
@@ -465,6 +466,106 @@ impl<T> Query<List<T>> {
     }
 }
 
+impl<T> Query<List<T>> {
+    /// Group the matching records by one or more keys (`GROUP BY`).
+    ///
+    /// `keys` is a field path, or a tuple of field paths to group by several
+    /// keys. Each key is a primitive field or a unit-only enum of the queried
+    /// model, directly or inside embedded structs. Each group yields one row,
+    /// so a grouped query must project with
+    /// [`select`](Query::select): a grouping key, or an aggregate from
+    /// [`toasty::stmt`](crate::stmt) such as [`count_all`](crate::stmt::count_all)
+    /// or [`sum`](crate::stmt::sum). Selecting a field that is neither a
+    /// grouping key nor inside an aggregate is an `invalid_statement` error,
+    /// returned before the query runs.
+    ///
+    /// Calling `group_by` again adds keys. Grouping is supported on SQL
+    /// databases.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[derive(Debug, toasty::Model)]
+    /// # struct Order {
+    /// #     #[key]
+    /// #     id: i64,
+    /// #     status: String,
+    /// #     region: String,
+    /// #     total: i64,
+    /// # }
+    /// use toasty::stmt::{count_all, sum};
+    ///
+    /// // Orders and revenue per status and region.
+    /// let q = Order::all()
+    ///     .group_by((Order::fields().status(), Order::fields().region()))
+    ///     .select((
+    ///         Order::fields().status(),
+    ///         Order::fields().region(),
+    ///         count_all(),
+    ///         sum(Order::fields().total()),
+    ///     ));
+    /// ```
+    pub fn group_by<E, U>(mut self, keys: E) -> Self
+    where
+        E: IntoExpr<U>,
+    {
+        let keys = match keys.into_expr().untyped {
+            stmt::Expr::Record(record) => record.fields,
+            key => vec![key],
+        };
+        self.untyped
+            .body
+            .as_select_mut_unwrap()
+            .group_by
+            .get_or_insert_with(stmt::GroupBy::implicit)
+            .exprs
+            .extend(keys);
+        self
+    }
+
+    /// Keep only the groups for which `predicate` holds (`HAVING`).
+    ///
+    /// The predicate is evaluated once per group, after grouping, so it can
+    /// compare aggregates such as [`count_all`](crate::stmt::count_all) or
+    /// [`sum`](crate::stmt::sum), and grouping keys. Use
+    /// [`filter`](Query::filter) for conditions on individual records.
+    /// Calling `having` again combines the predicates with AND. Without
+    /// [`group_by`](Query::group_by) all matching records form one group, and
+    /// the query returns its row or none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[derive(Debug, toasty::Model)]
+    /// # struct Order {
+    /// #     #[key]
+    /// #     id: i64,
+    /// #     customer: String,
+    /// #     total: i64,
+    /// # }
+    /// use toasty::stmt::sum;
+    ///
+    /// // Customers who spent more than 1000.
+    /// let q = Order::all()
+    ///     .group_by(Order::fields().customer())
+    ///     .having(sum(Order::fields().total()).gt(1000))
+    ///     .select((Order::fields().customer(), sum(Order::fields().total())));
+    /// ```
+    pub fn having(mut self, predicate: Expr<bool>) -> Self {
+        let group_by = self
+            .untyped
+            .body
+            .as_select_mut_unwrap()
+            .group_by
+            .get_or_insert_with(stmt::GroupBy::implicit);
+        group_by.having = Some(match group_by.having.take() {
+            Some(existing) => stmt::Expr::and(existing, predicate.untyped),
+            None => predicate.untyped,
+        });
+        self
+    }
+}
+
 impl<T: Model> Query<List<T>> {
     /// Convert this query into a [`RelationInsert`] statement that inserts `item` into the
     /// relation that produced this list query.
@@ -553,10 +654,12 @@ impl<M: Model> Query<List<M>> {
     /// let q: Query<u64> = Query::<List<User>>::all().count();
     /// ```
     pub fn count(mut self) -> Query<u64> {
-        // Aggregate all matching rows into a single `COUNT(*)` row
+        // Aggregate all matching rows into a single `COUNT(*)` row. Grouping
+        // keys stay, so verification can refuse the query instead of counting
+        // the records as if they were not grouped.
         let select = self.untyped.body.as_select_mut_unwrap();
         select.returning = Returning::Project(stmt::Expr::count_star());
-        select.group_by = Some(stmt::GroupBy::implicit());
+        select.group_by.get_or_insert_with(stmt::GroupBy::implicit);
         self.untyped.single = true;
 
         Query::from_untyped(self.untyped)
@@ -612,7 +715,19 @@ impl<M: Model> Query<List<M>> {
         E: IntoExpr<T>,
         T: Load,
     {
-        *self.untyped.returning_mut_unwrap() = Returning::Project(projection.into_expr().untyped);
+        let projection = projection.into_expr().untyped;
+
+        // An aggregate makes the matching records one group, which yields its
+        // row even when there are none.
+        if contains_aggregate(&projection) {
+            self.untyped
+                .body
+                .as_select_mut_unwrap()
+                .group_by
+                .get_or_insert_with(stmt::GroupBy::implicit);
+        }
+
+        *self.untyped.returning_mut_unwrap() = Returning::Project(projection);
 
         Query::from_untyped(self.untyped)
     }

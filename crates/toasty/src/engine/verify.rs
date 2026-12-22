@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::engine::lower::relation_expr::EmbedTarget;
 use crate::engine::{Engine, upsert};
+use crate::stmt::contains_aggregate;
 use toasty_core::Error;
 use toasty_core::driver::Capability;
 use toasty_core::{
@@ -242,6 +243,7 @@ impl stmt::Visit for Verify<'_, '_> {
         stmt::visit::visit_stmt_query(self, i);
 
         self.verify_single_query(i);
+        self.verify_aggregates(i);
         self.verify_order_by(i);
         self.verify_offset_key_matches_order_by(i);
         self.verify_limit_is_integer_literal(i);
@@ -435,6 +437,202 @@ impl Verify<'_, '_> {
         }
     }
 
+    /// Aggregates (`count`, `sum`, `avg`, `min`, `max`), `group_by` and
+    /// `having` are SQL. A grouped or aggregating query yields one row per
+    /// group, so everything it reads outside an aggregate must be one of its
+    /// grouping keys. An aggregate's argument is a primitive field of the
+    /// queried model; a grouping key may also be a unit-only enum, and may lie
+    /// inside embedded structs.
+    fn verify_aggregates(&mut self, i: &stmt::Query) {
+        let stmt::ExprSet::Select(select) = &i.body else {
+            return;
+        };
+        let order_by = i.order_by.as_ref().map(|o| &o.exprs[..]).unwrap_or(&[]);
+        let keys = select
+            .group_by
+            .as_ref()
+            .map(|g| &g.exprs[..])
+            .unwrap_or(&[]);
+        let having = select.group_by.as_ref().and_then(|g| g.having.as_ref());
+
+        let aggregates = select
+            .returning
+            .as_project()
+            .is_some_and(contains_aggregate)
+            || having.is_some_and(contains_aggregate)
+            || order_by.iter().any(|expr| contains_aggregate(&expr.expr));
+        let in_filter = contains_aggregate(select.filter.as_expr());
+
+        if !aggregates && !in_filter && !select.is_grouped() {
+            return;
+        }
+
+        if !self.capability.sql() {
+            // The planner refuses a plain `COUNT(*)`, naming `count()`.
+            if is_plain_count(select) && !in_filter {
+                return;
+            }
+            self.record(Error::unsupported_feature(format!(
+                "{} does not support aggregate queries (count, sum, avg, min, max, group_by, having)",
+                self.capability.driver_name
+            )));
+            return;
+        }
+
+        if in_filter {
+            self.record(Error::invalid_statement(
+                "an aggregate cannot be used in a filter, which is evaluated per record; \
+                 use having to filter groups",
+            ));
+            return;
+        }
+
+        let Some(source) = select.source.as_model() else {
+            return;
+        };
+
+        if !select.returning.is_project() {
+            self.record(Error::invalid_statement(
+                "a grouped query yields one row per group; choose what it reads with select(...)",
+            ));
+            return;
+        }
+
+        // `.count()` returns one number, so grouping keys have no place in it.
+        // `.first()` and `.one()` also return one row, but bound the query to
+        // its first group with a static limit.
+        let first_group = matches!(
+            &i.limit,
+            Some(stmt::Limit::Offset(limit)) if matches!(limit.limit, stmt::Expr::Static(_))
+        );
+        if i.single && !first_group && !keys.is_empty() && is_count_star(&select.returning) {
+            self.record(Error::invalid_statement(
+                "count() returns one number and cannot count a query grouped with group_by; \
+                 to count the records of each group, use select(count_all())",
+            ));
+            return;
+        }
+
+        if matches!(i.limit, Some(stmt::Limit::Cursor(_))) {
+            self.record(Error::unsupported_feature(
+                "cursor-based pagination of a grouped or aggregating query is not supported; \
+                 use limit and offset instead",
+            ));
+            return;
+        }
+
+        for key in keys {
+            if self.group_key_field(source.id, key).is_some() {
+                continue;
+            }
+            if self.reads_related_field(source.id, key) {
+                self.record(Error::unsupported_feature(
+                    "group_by cannot group by a field of a related record; \
+                     group by a field of the queried model, such as the foreign key",
+                ));
+                return;
+            }
+            let embedded = self
+                .resolve_field_path(source.id, key)
+                .is_some_and(|(field, _)| matches!(field.ty, app::FieldTy::Embedded(_)));
+            self.record(Error::invalid_statement(if embedded {
+                "group_by cannot group by an enum with data variants or a whole embedded \
+                 struct; group by a unit-only enum, or by the primitive fields inside the embed"
+            } else {
+                "group_by takes field paths: a primitive field or a unit-only enum of the \
+                 queried model, directly or inside embedded structs"
+            }));
+            return;
+        }
+
+        let mut check = CheckGrouped {
+            verify: self,
+            model: source.id,
+            keys,
+        };
+        if let Some(returning) = select.returning.as_project() {
+            check.visit_expr(returning);
+        }
+        if let Some(having) = having {
+            check.visit_expr(having);
+        }
+        for expr in order_by {
+            check.visit_expr(&expr.expr);
+        }
+    }
+
+    /// The field `expr` reads when it is a path to a primitive field of
+    /// `model`.
+    fn column_path_field(&self, model: ModelId, expr: &stmt::Expr) -> Option<&app::Field> {
+        let (field, in_embed) = self.resolve_field_path(model, expr)?;
+        if in_embed {
+            return None;
+        }
+
+        match &field.ty {
+            app::FieldTy::Primitive(primitive) if !matches!(primitive.ty, stmt::Type::Model(_)) => {
+                Some(field)
+            }
+            _ => None,
+        }
+    }
+
+    /// The field a grouping key reads: what [`Self::column_path_field`]
+    /// takes, a primitive field inside embedded structs, or a unit-only
+    /// enum. Each lowers to a single column.
+    fn group_key_field(&self, model: ModelId, expr: &stmt::Expr) -> Option<&app::Field> {
+        let (field, _) = self.resolve_field_path(model, expr)?;
+
+        match &field.ty {
+            app::FieldTy::Primitive(primitive) if !matches!(primitive.ty, stmt::Type::Model(_)) => {
+                Some(field)
+            }
+            app::FieldTy::Embedded(embedded) => match self.schema.app.model(embedded.target) {
+                app::Model::EmbeddedEnum(embed) if !embed.has_data_variants() => Some(field),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The field at the end of `expr` when it is a field path from `model`: a
+    /// field of the model, then fields of embedded structs. Also returns
+    /// whether the path steps into an embedded struct.
+    fn resolve_field_path(&self, model: ModelId, expr: &stmt::Expr) -> Option<(&app::Field, bool)> {
+        let (index, steps) = field_path_steps(expr)?;
+
+        let mut field = self.schema.app.model(model).as_root()?.fields.get(index)?;
+        let mut in_embed = false;
+        for &step in steps {
+            let app::FieldTy::Embedded(embedded) = &field.ty else {
+                return None;
+            };
+            let app::Model::EmbeddedStruct(embed) = self.schema.app.model(embedded.target) else {
+                return None;
+            };
+            in_embed = true;
+            field = embed.fields.get(step)?;
+        }
+
+        Some((field, in_embed))
+    }
+
+    /// Whether `expr` is a path from `model` through a `belongs_to` relation
+    /// to a field of the related record. Grouping reads the columns of the
+    /// query's own table, and such a field has none there.
+    fn reads_related_field(&self, model: ModelId, expr: &stmt::Expr) -> bool {
+        let Some((index, [_, ..])) = field_path_steps(expr) else {
+            return false;
+        };
+
+        self.schema
+            .app
+            .model(model)
+            .as_root()
+            .and_then(|root| root.fields.get(index))
+            .is_some_and(|field| matches!(field.ty, app::FieldTy::BelongsTo(_)))
+    }
+
     fn verify_offset_key_matches_order_by(&mut self, i: &stmt::Query) {
         let Some(stmt::Limit::Cursor(cursor)) = i.limit.as_ref() else {
             return;
@@ -575,6 +773,104 @@ impl Verify<'_, '_> {
                 }
             }
         }
+    }
+}
+
+/// Checks that a grouped query reads fields only as grouping keys or inside
+/// aggregates.
+struct CheckGrouped<'a, 'b, 'v> {
+    verify: &'b mut Verify<'a, 'v>,
+    model: ModelId,
+    keys: &'b [stmt::Expr],
+}
+
+impl stmt::Visit for CheckGrouped<'_, '_, '_> {
+    fn visit_expr(&mut self, expr: &stmt::Expr) {
+        if self.keys.contains(expr) {
+            return;
+        }
+
+        match expr {
+            stmt::Expr::Func(stmt::ExprFunc::Count(stmt::FuncCount { arg: None, .. })) => {}
+            stmt::Expr::Func(stmt::ExprFunc::Count(stmt::FuncCount { arg: Some(arg), .. }))
+            | stmt::Expr::Func(stmt::ExprFunc::Aggregate(stmt::FuncAggregate { arg, .. })) => {
+                if contains_aggregate(arg) {
+                    self.verify.record(Error::invalid_statement(
+                        "an aggregate cannot contain another aggregate",
+                    ));
+                } else if self.verify.reads_related_field(self.model, arg) {
+                    self.verify.record(Error::unsupported_feature(
+                        "an aggregate cannot read a field of a related record",
+                    ));
+                } else if self.verify.column_path_field(self.model, arg).is_none() {
+                    self.verify.record(Error::invalid_statement(
+                        "an aggregate takes a field path: a primitive field of the queried model",
+                    ));
+                }
+            }
+            stmt::Expr::Reference(stmt::ExprReference::Field { nesting: 0, .. })
+            | stmt::Expr::Project(_)
+                if is_field_path(expr) =>
+            {
+                let name = self
+                    .verify
+                    .column_path_field(self.model, expr)
+                    .map(|field| format!("`{}` ", field.name))
+                    .unwrap_or_default();
+                self.verify.record(Error::invalid_statement(format!(
+                    "the field {name}is read by a grouped or aggregating query but is neither \
+                     a group_by key nor inside an aggregate"
+                )));
+            }
+            _ => stmt::visit::visit_expr(self, expr),
+        }
+    }
+
+    // A subquery reads its own records.
+    fn visit_stmt(&mut self, _: &stmt::Statement) {}
+
+    fn visit_stmt_query(&mut self, _: &stmt::Query) {}
+}
+
+/// Whether the returning clause is `COUNT(*)` and nothing else.
+fn is_count_star(returning: &stmt::Returning) -> bool {
+    matches!(
+        returning.as_project(),
+        Some(stmt::Expr::Func(stmt::ExprFunc::Count(stmt::FuncCount {
+            arg: None,
+            filter: None,
+        })))
+    )
+}
+
+/// Whether the select is an ungrouped `COUNT(*)`, as `.count()` builds it.
+fn is_plain_count(select: &stmt::Select) -> bool {
+    !select.is_grouped() && is_count_star(&select.returning)
+}
+
+/// The first field and the further steps of a field path rooted at the current
+/// query's model.
+fn field_path_steps(expr: &stmt::Expr) -> Option<(usize, &[usize])> {
+    match expr {
+        stmt::Expr::Reference(stmt::ExprReference::Field { nesting: 0, index }) => {
+            Some((*index, &[]))
+        }
+        stmt::Expr::Project(project) => match &*project.base {
+            stmt::Expr::Reference(stmt::ExprReference::Field { nesting: 0, index }) => {
+                Some((*index, project.projection.as_slice()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a field path rooted at the current query's model.
+fn is_field_path(expr: &stmt::Expr) -> bool {
+    match expr {
+        stmt::Expr::Reference(stmt::ExprReference::Field { nesting: 0, .. }) => true,
+        stmt::Expr::Project(project) => is_field_path(&project.base),
+        _ => false,
     }
 }
 
@@ -995,6 +1291,41 @@ mod tests {
             offset: Some(stmt::Value::U64(5).into()),
         }));
         verify_with(&Capability::SQLITE, Statement::Query(query)).unwrap();
+    }
+
+    #[test]
+    fn aggregates_are_rejected_on_ddb() {
+        let query = |returning, group_by| {
+            let mut query = stmt::Query::new_select(ModelId(0), stmt::Filter::ALL);
+            let select = query.body.as_select_mut_unwrap();
+            select.returning = stmt::Returning::Project(returning);
+            select.group_by = Some(group_by);
+            Statement::Query(query)
+        };
+        let field = || Expr::ref_self_field(ModelId(0).field(0));
+        let sum = || Expr::aggregate(stmt::AggregateFunc::Sum, field());
+
+        let grouped = stmt::GroupBy {
+            exprs: vec![field()],
+            having: None,
+        };
+        let having = stmt::GroupBy {
+            exprs: vec![],
+            having: Some(Expr::gt(Expr::count_star(), Expr::from(1i64))),
+        };
+
+        for stmt in [
+            query(sum(), stmt::GroupBy::implicit()),
+            query(Expr::count_star(), grouped),
+            query(Expr::count_star(), having),
+        ] {
+            let err = verify_with(&Capability::DYNAMODB, stmt).unwrap_err();
+            assert!(err.is_unsupported_feature(), "unexpected error: {err}");
+        }
+
+        // The planner refuses a plain `.count()`.
+        let count = query(Expr::count_star(), stmt::GroupBy::implicit());
+        assert!(verify_with(&Capability::DYNAMODB, count).is_ok());
     }
 
     #[test]

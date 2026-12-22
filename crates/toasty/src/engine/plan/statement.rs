@@ -109,6 +109,7 @@ use crate::{
         index::{self, IndexPlan},
         mir,
         plan::HirPlanner,
+        select_item::{AggregateItem, AggregateKind},
     },
 };
 
@@ -516,15 +517,15 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
                     *expr = stmt::Expr::arg_project(0, [column]);
                     false
                 }
-                stmt::Expr::Func(stmt::ExprFunc::Count(stmt::FuncCount { arg: None, .. }))
-                    if is_returning_projection =>
-                {
+                stmt::Expr::Func(_) if is_returning_projection && expr.is_aggregate() => {
+                    let item = SelectItem::from_aggregate(expr).unwrap();
                     let index = self
                         .stmt_info
                         .load_data_select_items
                         .get()
                         .unwrap()
-                        .get_index_of_count_star();
+                        .get_index_of(&item)
+                        .unwrap();
                     reads_row = true;
                     *expr = stmt::Expr::arg_project(0, [index]);
                     false
@@ -558,19 +559,36 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
     }
 
     fn extract_columns_from_returning(&mut self, returning: &Returning) {
-        stmt::visit::for_each_expr(returning, |expr| match expr {
-            stmt::Expr::Reference(expr_reference) => {
-                assert!(
-                    expr_reference.is_column(),
-                    "TODO: expr_reference = {expr_reference:#?}"
-                );
-                self.load_data.select_items.insert((*expr_reference).into());
+        /// Collects the items a returning clause reads. An aggregate is one
+        /// item: the column inside it is aggregated by the database, not
+        /// selected.
+        struct CollectSelectItems<'a>(&'a mut SelectItems);
+
+        impl stmt::Visit for CollectSelectItems<'_> {
+            fn visit_expr(&mut self, expr: &stmt::Expr) {
+                if let Some(item) = SelectItem::from_aggregate(expr) {
+                    self.0.insert(item);
+                    return;
+                }
+
+                if let stmt::Expr::Reference(expr_reference) = expr {
+                    assert!(
+                        expr_reference.is_column(),
+                        "TODO: expr_reference = {expr_reference:#?}"
+                    );
+                    self.0.insert((*expr_reference).into());
+                }
+
+                stmt::visit::visit_expr(self, expr);
             }
-            stmt::Expr::Func(stmt::ExprFunc::Count(stmt::FuncCount { arg: None, .. })) => {
-                self.load_data.select_items.insert(SelectItem::CountStar);
-            }
-            _ => {}
-        })
+        }
+
+        if let Some(returning) = returning {
+            stmt::Visit::visit_returning(
+                &mut CollectSelectItems(&mut self.load_data.select_items),
+                returning,
+            );
+        }
     }
 
     /// Extract arguments needed to perform data loading
@@ -709,6 +727,14 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
     /// not when the column is masked there (e.g. a `Deferred` foreign key,
     /// which is returned as `NULL` unless explicitly included).
     fn collect_filter_columns(&mut self, stmt: &stmt::Statement) {
+        debug_assert!(
+            stmt.as_query()
+                .and_then(|query| query.body.as_select())
+                .is_none_or(|select| select.group_by.is_none()),
+            "a grouped select cannot be batch-loaded: it cannot return its filter columns; \
+             stmt={stmt:#?}"
+        );
+
         let Some(filter) = stmt.filter() else {
             return;
         };
@@ -992,8 +1018,13 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
         stmt: stmt::Statement,
         returning: &mut Returning,
     ) -> Result<mir::NodeId> {
-        // COUNT(*) is SQL-only
-        if self.load_data.select_items.contains(&SelectItem::CountStar)
+        // Aggregates are SQL-only. Verification refuses all but a plain
+        // `COUNT(*)`, which reaches here.
+        if self
+            .load_data
+            .select_items
+            .iter()
+            .any(SelectItem::is_aggregate)
             && !self.planner.engine.capability().sql()
         {
             return Err(toasty_core::Error::unsupported_feature(format!(
@@ -1057,19 +1088,40 @@ impl<'a, 'b> PlanStatement<'a, 'b> {
         }
 
         // A select whose filter is `false` matches no rows, so it needs no
-        // database round trip. An aggregate over no rows is still one row
-        // (`COUNT(*)` is zero); anything else yields no rows.
+        // database round trip. An aggregate over no rows is still one row (a
+        // count is zero, any other aggregate `NULL`); anything else yields no
+        // rows. With `HAVING` and no grouping keys the predicate decides
+        // whether that one row is returned, so the database runs it.
         if let Some(query) = stmt.as_query()
             && let stmt::ExprSet::Select(select) = &query.body
             && select.filter.is_false()
+            && !select
+                .group_by
+                .as_ref()
+                .is_some_and(|group_by| group_by.is_implicit() && group_by.having.is_some())
         {
+            debug_assert!(
+                select.group_by.is_some()
+                    || !self
+                        .load_data
+                        .select_items
+                        .iter()
+                        .any(SelectItem::is_aggregate),
+                "aggregate select without a `GroupBy`; select={select:#?}"
+            );
+
             let rows = if select.is_scalar_aggregate() {
                 let row = self
                     .load_data
                     .select_items
                     .iter()
                     .map(|item| match item {
-                        SelectItem::CountStar => stmt::Value::from(0u64),
+                        SelectItem::CountStar
+                        | SelectItem::Aggregate(AggregateItem {
+                            func: AggregateKind::Count,
+                            ..
+                        }) => stmt::Value::from(0u64),
+                        SelectItem::Aggregate(_) => stmt::Value::Null,
                         SelectItem::ExprReference(_) => {
                             unreachable!("aggregate select over a bare column; select={select:#?}")
                         }

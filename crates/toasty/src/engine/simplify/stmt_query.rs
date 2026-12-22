@@ -25,10 +25,17 @@ impl Simplify<'_> {
         }
     }
 
+    /// Returns `true` if the query provably yields no rows. An aggregate over
+    /// one implicit group is never empty: it yields its row over no input, or
+    /// has a `HAVING` predicate that the database must evaluate.
     pub(super) fn stmt_query_is_empty(&self, query: &stmt::Query) -> bool {
         match &query.body {
             stmt::ExprSet::Select(select) => {
-                self.stmt_select_is_empty(select) && !select.is_scalar_aggregate()
+                let one_group = select
+                    .group_by
+                    .as_ref()
+                    .is_some_and(stmt::GroupBy::is_implicit);
+                self.stmt_select_is_empty(select) && !one_group
             }
             body => body.is_empty(),
         }

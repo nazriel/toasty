@@ -267,10 +267,16 @@ fn preserves_query_modifiers_and_negated_membership() {
     locked.locks.push(stmt::Lock::Update);
     let mut single = base.clone();
     single.single = true;
+    let mut grouped = base.clone();
+    grouped.body.as_select_mut_unwrap().group_by = Some(stmt::GroupBy {
+        exprs: vec![field::<User>(0)],
+        having: Some(Expr::gt(field::<User>(0), 5)),
+    });
     let others = [
         Expr::in_subquery(field::<Post>(1), limited),
         Expr::in_subquery(field::<Post>(1), locked),
         Expr::in_subquery(field::<Post>(1), single),
+        Expr::in_subquery(field::<Post>(1), grouped),
         Expr::not_in_subquery(field::<Post>(1), base),
     ];
     for other in others {

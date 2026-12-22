@@ -332,6 +332,10 @@ Query builders support these terminal methods:
 | `.exec(&mut db)` | `Result<Vec<User>>` |
 | `.first().exec(&mut db)` | `Result<Option<User>>` |
 | `.get(&mut db)` | `Result<User>` |
+| `.count().exec(&mut db)` | `Result<u64>` |
+
+To summarize records with sums, averages, minimums, maximums, or counts per
+group, see [Aggregates and Grouping](./aggregates-and-grouping.md).
 
 > **Runnable example:** [`product-search`] builds filter expressions, sorts, cursor-paginates, and projects columns.
 

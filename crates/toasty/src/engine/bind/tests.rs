@@ -537,6 +537,52 @@ fn order_by_subquery_refines_a_float_filter_to_the_column_type() {
     );
 }
 
+#[test]
+fn having_refines_a_param_to_the_type_of_the_aggregate() {
+    #[derive(toasty::Model)]
+    struct Item {
+        #[key]
+        id: String,
+        weight: f32,
+    }
+
+    let schema = test_schema_with(&[Item::schema()]);
+    let table = &schema.db.tables[0];
+    let weight = table.columns.iter().find(|c| c.name == "weight").unwrap();
+    let aggregate = |func| {
+        Expr::aggregate(
+            func,
+            Expr::column(stmt::ExprReference::column(0, weight.id.index)),
+        )
+    };
+
+    let mut query = stmt::Query::new_select(stmt::Source::table(table.id), stmt::Filter::default());
+    query.body.as_select_mut_unwrap().group_by = Some(stmt::GroupBy {
+        exprs: vec![],
+        having: Some(Expr::and(
+            Expr::gt(
+                aggregate(stmt::AggregateFunc::Sum),
+                Expr::Value(Value::from(1.5f32)),
+            ),
+            Expr::gt(
+                aggregate(stmt::AggregateFunc::Avg),
+                Expr::Value(Value::from(1.5f64)),
+            ),
+        )),
+    });
+    let mut stmt = stmt::Statement::Query(query);
+
+    let params = run(
+        &mut stmt,
+        &schema.db,
+        &toasty_core::driver::Capability::SQLITE,
+    );
+
+    // The sum has the column's type, the average is a double.
+    let tys: Vec<_> = params.iter().map(|param| &param.ty).collect();
+    assert_eq!(tys, [&weight.storage_ty, &db::Type::Float(8)]);
+}
+
 // ============================================================================
 // Projection type inference
 // ============================================================================

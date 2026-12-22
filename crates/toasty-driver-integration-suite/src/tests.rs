@@ -77,6 +77,7 @@ pub mod order_by_related_value;
 pub mod order_by_related_value_typed;
 pub mod paginate_include;
 pub mod paginate_multi_column;
+pub mod query_aggregate;
 pub mod query_count;
 pub mod query_in_list;
 pub mod raw_identifier_fields;

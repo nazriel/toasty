@@ -48,7 +48,8 @@ impl Simplify<'_> {
     /// Queries with limits also stay separate. For example, adding `active`
     /// to `WHERE name = 'alice' LIMIT 1` can select a different user from the
     /// one chosen before the merge. This rule also skips ordering, locks,
-    /// CTEs, joins, set operations, and queries marked as returning one row.
+    /// CTEs, joins, set operations, grouping, and queries marked as returning
+    /// one row.
     /// Those query restrictions also apply to nested subqueries. Queries that
     /// contain function calls or references to an outer query stay separate
     /// too. This rule combines only positive `IN` checks, not `NOT IN` checks.
@@ -250,7 +251,11 @@ impl Visit for SafeQuery {
                         && from.joins.is_empty())
             }
         };
-        if !plain_source || !matches!(select.returning, stmt::Returning::Project(_)) {
+        // Merging keeps one query's grouping and only the filter of the other.
+        if !plain_source
+            || !matches!(select.returning, stmt::Returning::Project(_))
+            || select.group_by.is_some()
+        {
             self.0 = false;
             return;
         }
