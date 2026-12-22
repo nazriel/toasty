@@ -2,6 +2,7 @@ use crate::prelude::*;
 
 use toasty_core::{
     driver::Operation,
+    schema::db::Type,
     stmt::{ExprSet, InsertTarget, Statement},
 };
 
@@ -166,5 +167,45 @@ pub async fn specify_uuid_as_bytes(test: &mut Test) -> Result<()> {
         let read = Item::get_by_id(&mut db, &created.id).await?;
         assert_eq!(read.val, val);
     }
+    Ok(())
+}
+
+/// A `Uuid` stored as bytes is read through a cast. Where the database has its
+/// own UUID type, a plain `Uuid` column on the other side of a comparison has
+/// no such cast to give up, and the two do not compare.
+#[driver_test(requires(sql))]
+pub async fn comparing_columns_of_different_storage(test: &mut Test) -> Result<()> {
+    #[derive(Debug, toasty::Model)]
+    struct Item {
+        #[key]
+        #[auto]
+        id: uuid::Uuid,
+
+        #[column(type = blob)]
+        stored_as_bytes: uuid::Uuid,
+
+        plain: uuid::Uuid,
+    }
+
+    let mut db = test.setup_db(models!(Item)).await;
+
+    let val = uuid::Uuid::new_v4();
+    Item::create()
+        .stored_as_bytes(val)
+        .plain(val)
+        .exec(&mut db)
+        .await?;
+
+    let result = Item::filter(Item::fields().stored_as_bytes().eq(Item::fields().plain()))
+        .exec(&mut db)
+        .await;
+
+    if test.capability().storage_types.default_uuid_type == Type::Uuid {
+        let err = assert_err!(result);
+        assert!(err.is_unsupported_feature(), "{err}");
+    } else {
+        assert_eq!(result?.len(), 1);
+    }
+
     Ok(())
 }

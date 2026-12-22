@@ -2393,7 +2393,13 @@ impl<'a, 'b> LowerStatement<'a, 'b> {
                 let base = expr.take();
                 *expr = stmt::Expr::cast(base, target_ty.clone());
             }
-            _ => todo!("cast_expr: cannot cast {expr:#?} to {target_ty:?}"),
+            _ => {
+                self.state
+                    .errors
+                    .push(crate::Error::unsupported_feature(format!(
+                        "a comparison operand cannot be cast to {target_ty:?}"
+                    )));
+            }
         }
     }
 }
