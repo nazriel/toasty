@@ -541,6 +541,11 @@ let users = User::filter(User::fields().profile().score().gt(50))
 # }
 ```
 
+`.is_some()` and `.is_none()` on such a path test the related record's
+field, so a row without a related record matches neither. To include those
+rows, add a null check on the foreign key itself:
+`Profile::fields().user().bio().is_none().or(Profile::fields().user_id().is_none())`.
+
 ### `any` — at least one match
 
 For `HasMany` relations, `.any()` tests whether at least one related record
